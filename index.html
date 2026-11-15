@@ -61,28 +61,30 @@
     }
   </script>
   <script src="js/theme.js"></script>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.orange.min.css"
-    integrity="sha384-Lm2BRg+RVlMvrTWma56pxmcU1F+JLC10iu1gmc37k8aBIhcsVT4htOZ7eubKpUV7" crossorigin="anonymous">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3.0.0-alpha.1/dist/femto.min.css"
+    integrity="sha384-q4M4Exo2MTNJ35cHvwDcVzHMbKhB6nPOVEpoT6JnVChvKwIQf1CG4ZA7RCSlLop8" crossorigin="anonymous">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3.0.0-alpha.1/css/themes/orange.css"
+    integrity="sha384-Ru583dkE8/0Jba/cdKFz5PJTyMnfCX7SSMoks8ytXWq+ckuuN3wKz6C1g8OcN1MT" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/acme@5.3.0/index.css"
     integrity="sha384-U2Cwo4qBTs74k28Xy82giXTL4Hl4gcASesb5uRlclWjZdE051iTEwHlW05jSvPJi" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/permanent-marker@5.3.0/index.css"
     integrity="sha384-CMsh6IR48JKQQPH0gJJDTlh/8atPvP99yKNCRbdaYanh1YOamHlq4z3zfA6Ady11" crossorigin="anonymous">
   <style>
     :root {
-      --display-font: Acme, var(--pico-font-family-sans-serif);
+      --display-font: Acme, var(--femto-font-family-sans-serif);
       --marker-font: 'Permanent Marker', 'Segoe Print', 'Bradley Hand', Chilanka, casual, cursive;
     }
     /* Acme and Permanent Marker ship one weight, so bold text in them keeps it instead of a synthesized bold. */
-    h1, h2, h3, h4, h5, h6 { --pico-font-family: var(--display-font); font-synthesis-weight: none; }
+    h1, h2, h3, h4, h5, h6 { --femto-font-family: var(--display-font); font-synthesis-weight: none; }
     #brand, #splash h1 {
       font-family: var(--marker-font);
       font-synthesis-weight: none;
-      color: var(--pico-primary);
-      background: linear-gradient(90deg, var(--pico-primary), var(--pico-primary-hover));
+      color: var(--femto-primary);
+      background: linear-gradient(90deg, var(--femto-primary), var(--femto-primary-hover));
       background-clip: text;
       -webkit-text-fill-color: transparent;
     }
-    /* The wordmark is the page's h1, so it drops Pico's heading margin and tight line height. */
+    /* The wordmark is the page's h1, so it drops femto's heading margin and tight line height. */
     #brand {
       margin: 0;
       line-height: inherit;
@@ -99,11 +101,11 @@
       justify-content: center;
       min-height: max(24rem, 100svh - 14rem);
       text-align: center;
-      background: radial-gradient(closest-side, color-mix(in srgb, var(--pico-primary) 16%, transparent), transparent);
+      background: radial-gradient(closest-side, color-mix(in srgb, var(--femto-primary) 16%, transparent), transparent);
     }
     #splash > .fa-link {
       font-size: clamp(3rem, 10vw, 5rem);
-      color: var(--pico-primary);
+      color: var(--femto-primary);
     }
     #splash hgroup { margin-block: 1rem 1.5rem; }
     /* The padding keeps Permanent Marker's tall glyphs inside the box, since the gradient fill paints only within it. */
@@ -115,12 +117,12 @@
       font-size: clamp(1.5rem, (100vw - 3rem) / 10.5, 6rem);
       line-height: 1.1;
       text-wrap: balance;
-      filter: drop-shadow(0 0.05em 0.25em color-mix(in srgb, var(--pico-primary) 35%, transparent));
+      filter: drop-shadow(0 0.05em 0.25em color-mix(in srgb, var(--femto-primary) 35%, transparent));
     }
     #splash hgroup > p {
       font-family: var(--display-font);
       font-size: clamp(1.25rem, 4vw, 1.75rem);
-      color: var(--pico-h2-color);
+      color: var(--femto-h2-color);
     }
     #splash > p { max-width: 34rem; }
     #begin-game {
@@ -143,13 +145,13 @@
     @keyframes splash-swing {
       from { opacity: 0; transform: rotate(-45deg) scale(0.5); }
     }
-    /* Pico shrinks grouped buttons to their narrowest width, and browsers may break a line right after an icon. */
+    /* femto shrinks grouped buttons to their narrowest width, and browsers may break a line right after an icon. */
     [role=group] > button, [role=search] > button, nav button { white-space: nowrap; }
     #player-buttons { flex-wrap: wrap; }
-    /* The grid gap spaces the welcome cards, so they drop Pico's card and paragraph bottom margins. */
-    #welcome .grid { margin-bottom: var(--pico-block-spacing-vertical); }
+    /* The grid gap spaces the welcome cards, so they drop femto's card and paragraph bottom margins. */
+    #welcome .grid { margin-bottom: var(--femto-block-spacing-vertical); }
     #welcome article, #welcome article > :last-child { margin-bottom: 0; }
-    body > footer { color: var(--pico-muted-color); }
+    body > footer { color: var(--femto-muted-color); }
     /* Headings take focus only so screen readers announce a new view; they are not controls, so they skip the ring. */
     h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
     /* On narrow screens the header buttons wrap below the title, still right-aligned. */
