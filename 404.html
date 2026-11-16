@@ -10,25 +10,27 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <script src="/js/theme.js"></script>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.orange.min.css"
-    integrity="sha384-Lm2BRg+RVlMvrTWma56pxmcU1F+JLC10iu1gmc37k8aBIhcsVT4htOZ7eubKpUV7" crossorigin="anonymous">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3.0.0-alpha.1/dist/femto.min.css"
+    integrity="sha384-q4M4Exo2MTNJ35cHvwDcVzHMbKhB6nPOVEpoT6JnVChvKwIQf1CG4ZA7RCSlLop8" crossorigin="anonymous">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@leoherzog/femto@3.0.0-alpha.1/css/themes/orange.css"
+    integrity="sha384-Ru583dkE8/0Jba/cdKFz5PJTyMnfCX7SSMoks8ytXWq+ckuuN3wKz6C1g8OcN1MT" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/acme@5.3.0/index.css"
     integrity="sha384-U2Cwo4qBTs74k28Xy82giXTL4Hl4gcASesb5uRlclWjZdE051iTEwHlW05jSvPJi" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/permanent-marker@5.3.0/index.css"
     integrity="sha384-CMsh6IR48JKQQPH0gJJDTlh/8atPvP99yKNCRbdaYanh1YOamHlq4z3zfA6Ady11" crossorigin="anonymous">
   <style>
     :root {
-      --display-font: Acme, var(--pico-font-family-sans-serif);
+      --display-font: Acme, var(--femto-font-family-sans-serif);
       --marker-font: 'Permanent Marker', 'Segoe Print', 'Bradley Hand', Chilanka, casual, cursive;
     }
     /* Acme and Permanent Marker ship one weight, so bold text in them keeps it instead of a synthesized bold. */
-    h1 { --pico-font-family: var(--display-font); font-synthesis-weight: none; }
+    h1 { --femto-font-family: var(--display-font); font-synthesis-weight: none; }
     #brand {
       font-family: var(--marker-font);
       font-synthesis-weight: none;
       font-size: 1.25rem;
-      color: var(--pico-primary);
-      background: linear-gradient(90deg, var(--pico-primary), var(--pico-primary-hover));
+      color: var(--femto-primary);
+      background: linear-gradient(90deg, var(--femto-primary), var(--femto-primary-hover));
       background-clip: text;
       -webkit-text-fill-color: transparent;
     }
@@ -44,11 +46,11 @@
     }
     main > .fa-link-slash {
       font-size: clamp(3rem, 10vw, 5rem);
-      color: var(--pico-primary);
+      color: var(--femto-primary);
     }
     main hgroup { margin-block: 1rem 1.5rem; }
     main [role=button] { font-family: var(--display-font); font-size: 1.25rem; }
-    body > footer { color: var(--pico-muted-color); }
+    body > footer { color: var(--femto-muted-color); }
     /* Font Awesome keeps each fa-NAME class on the SVG it swaps in, so only the current theme's icon shows. */
     :root[data-theme] #theme .fa-circle-half-stroke,
     :root:not([data-theme=light]) #theme .fa-sun,
