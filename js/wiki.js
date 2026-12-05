@@ -38,6 +38,11 @@ const TRAIL_OK = /^\s*($|[\n(\[,;:–—\-\/†*‡"'’”)]|\.(\s|$)|(or|aka|a
 const SCI_LEAD = /^[^()\n]*\($/;
 // A quoted title and an opening quoted parenthesis, as in "Bóg się rodzi" (", whose link is the translated title.
 const QUOTED_LEAD = /^\s*["“][^"”\n]+["”]\s*\(\s*["“]$/;
+// One to three plain words and "or", as in "Doctor bird or ", a local name before the linked one. A leading quote or
+// digit never matches, so a title such as "Dead or Alive" that links only its last word stays unclaimed.
+const ALIAS_LEAD = /^\s*(?:\p{L}[\p{L}\p{M}'’.-]*\s+){1,3}or\s+$/u;
+// Formatting that, around both a local name and its link, makes them one title, as in <i>Trick or [[Treat]]</i>.
+const RUN = 'i, b, em, strong, q';
 // Markup whose text is not part of an entry's visible name.
 const HIDDEN = 'sup, style, script, .sortkey, .flagicon, [style*="display:none"], [style*="display: none"]';
 // Nested structures whose text is not the entry's own name, unless the entry's link sits inside them.
@@ -57,7 +62,7 @@ const PROFILE_MIN_ITEMS = 5;
 const KIND_MIN_SHARE = 0.25;
 
 /** Board rules version; cached boards built under other rules are rebuilt. */
-export const RULES = 4;
+export const RULES = 5;
 
 function sleep(ms, signal) {
   if (signal) signal.throwIfAborted();
@@ -364,9 +369,10 @@ function linkColumn(layout, start, table, skip) {
   return best === -1 ? [] : [best];
 }
 
-// Visible text of `entry` before and after `link`, skipping hidden markup and nested lists or tables, and the
-// number of other links on the way. A <br> or a nested list item breaks the line.
-function textAround(entry, link) {
+// Visible text of `entry` before and after `link`, skipping hidden markup, nested lists or tables, and elements
+// matching `skip` that do not hold the link, and the number of other links on the way. A <br> or a nested list item
+// breaks the line.
+function textAround(entry, link, skip = null) {
   let before = '';
   let after = '';
   let seen = false;
@@ -385,7 +391,8 @@ function textAround(entry, link) {
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
-    if (node !== entry && !node.contains(link) && (node.matches(HIDDEN) || node.matches(NESTED))) return;
+    if (node !== entry && !node.contains(link) &&
+      (node.matches(HIDDEN) || node.matches(NESTED) || (skip !== null && node.matches(skip)))) return;
     if (node.tagName === 'BR') {
       add('\n');
       return;
@@ -398,13 +405,27 @@ function textAround(entry, link) {
   return { before: before, after: after, otherLinks: otherLinks };
 }
 
+// Whether `link` comes after a local name and "or" on its line, outside any formatting that also holds the name.
+function aliasLead(entry, link, line) {
+  if (!ALIAS_LEAD.test(line)) return false;
+  const run = link.closest(RUN);
+  return run === null || !entry.contains(run) || textAround(run, link).before.trim() === '';
+}
+
 // The link that names an entry: its first article link, when the link starts its line and a separator or nothing
 // follows, or plain words follow and the entry holds no other link. A link in the parenthetical after a plain name
-// also counts when it is italic, a scientific name, or quoted after a quoted name, a translated title.
+// also counts when it is italic, a scientific name, or quoted after a quoted name, a translated title. So does a link
+// after a local name and "or", as in "Doctor bird or [[Red-billed streamertail]]", when nothing but italic notes such
+// as "established 2012" follows it on its line.
 function leadLink(entry, links) {
   const link = links[0];
   const around = textAround(entry, link);
   const line = around.before.slice(around.before.lastIndexOf('\n') + 1);
+  if (aliasLead(entry, link, line)) {
+    // Anything else after the link makes it a phrase, not a name: "Compact pickup truck or [[chassis cab]]." in a
+    // description column, "Main group or [[Galilean moons]]: [[Io (moon)|Io]], …", "Chicken or [[Turkey]] sandwich".
+    return textAround(entry, link, 'i').after.split('\n')[0].trim() === '' ? link : null;
+  }
   const italic = link.closest('i');
   const paren = (SCI_LEAD.test(line) && italic !== null && entry.contains(italic)) || QUOTED_LEAD.test(line);
   if (!LEAD_OK.test(line) && !paren) return null;
