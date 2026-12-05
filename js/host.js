@@ -18,6 +18,12 @@ const MAX_PLAYERS = 6;
 // Phases before the first round, when there is nothing for the scoreboard to show.
 const BEFORE_GAME = ['splash', 'welcome', 'lobby'];
 const MISS_LABELS = { miss: 'Miss', nofit: 'Doesn\'t fit', repeat: 'Repeat' };
+// Why the board rules left an entry unchecked, keyed by the `reason` wiki.js gives it.
+const REASON_TAGS = {
+  'section link': 'linked to a section of this article',
+  'side section': 'under a side heading',
+  'other performer': 'another performer\'s work'
+};
 
 function defaultUi() {
   return {
@@ -373,7 +379,8 @@ function itemTags(item, pickedBy) {
   const tags = [];
   if (pickedBy !== undefined) tags.push('picked by ' + playerName(state, pickedBy));
   if (item.offList) tags.push('off-list');
-  if (item.outlier) tags.push('unlike the other items');
+  if (item.reason) tags.push(REASON_TAGS[item.reason]);
+  else if (item.outlier) tags.push('unlike the other items');
   if (item.disambig) tags.push('disambiguation');
   if (item.error) tags.push('pageviews failed');
   else if (item.noData) tags.push('no pageview data');

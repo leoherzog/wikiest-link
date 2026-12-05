@@ -1,7 +1,8 @@
-// Browser client for the MediaWiki Action API and the Wikimedia pageviews API:
+// Browser client for the MediaWiki Action API on English Wikipedia and Wikidata, and the Wikimedia pageviews API:
 // category search, page link extraction, title resolution, pageviews, and board building.
 
 const API = 'https://en.wikipedia.org/w/api.php';
+const WIKIDATA = 'https://www.wikidata.org/w/api.php';
 const PAGEVIEWS = 'https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/';
 const WIKI_BASE = 'https://en.wikipedia.org/wiki/';
 const USER_AGENT = 'WikiestLink/1.0 (https://spitball.show; podcast@spitball.show)';
@@ -22,7 +23,14 @@ const LINK = 'a[href]:not(.mw-selflink)';
 const NOT_ITEMS = '.infobox, .gallery, figure, .thumb';
 const END_SECTIONS = ['see also', 'notes', 'references', 'citations', 'sources', 'bibliography',
   'further reading', 'external links'];
+// Headings over links that are not the list's own entries, though the links keep their groups. "Former", "defunct",
+// "discontinued", "upcoming" and "concept" stay off: they head real entries more often than not.
+const NON_ENTRY_HEADING = /\b(proposed|future|planned|under construction|unbuilt|cancell?ed|unreleased|unproduced|unlicensed|finalists?|nominees?|candidates?|honou?rable mentions?|accolades|awards|terminology)\b|^(related|similar)\b/i;
 const NAME_HEADER = /\b(name|title)s?\b/i;
+// A name column leads a table instead of its list-noun column when it gives at least NAME_MIN_LEADS lead links and
+// NAME_LEAD_RATIO times as many as the noun column.
+const NAME_MIN_LEADS = 3;
+const NAME_LEAD_RATIO = 2;
 // Header words that name a role or attribute of a row rather than its subject. The fallback column skips them.
 const ROLE_HEADER = /\b(artists?|bands?|brands?|manufacturers?|makers?|compan(y|ies)|studios?|labels?|publishers?|developers?|producers?|produced|directors?|directed|writers?|written|screenplay|story|composers?|composed|lyricists?|performers?|performed|actors?|actress(es)?|cast|portrayed|voiced|played|hosts?|hosted|networks?|channels?|stations?|nominees?|category|countr(y|ies)|nations?|nationality|states?|regions?|locations?|origin|birthplace|genre|platforms?)\b/i;
 const NAMESPACE = /^(file|image|media|category|template|help|wikipedia|wp|portal|special|talk|user|module|draft|mediawiki|timedtext)( talk)?:/i;
@@ -60,9 +68,20 @@ const EXTRA_SCORE = 0.5;
 const PROFILE_MIN_ITEMS = 5;
 // A kind of item from KINDS stays an item only when at least this share of the list's items are that kind.
 const KIND_MIN_SHARE = 0.25;
+// Words that never count when comparing a link's text with its target's title, or a title with a category's name.
+const MINOR_WORDS = new Set(['the', 'a', 'an', 'of', 'and', 'or', 'in', 'on', 'for', 'to', 'de', 'la', 'le', 'el', 'da',
+  'di', 'von', 'van', 's']);
+// The Wikidata property whose shared value marks a list of one performer's works.
+const PERFORMER = 'P175';
+// The dominant performer rule applies when PERFORMER_MIN_SHARE of the items have performers and one performer is on
+// DOMINANT_SHARE of those. An item whose performers are all on under PERFORMER_ALLOW_SHARE of them then starts
+// unchecked. Its own performer is one of them, so that takes more than 1 / PERFORMER_ALLOW_SHARE items with performers.
+const PERFORMER_MIN_SHARE = 0.3;
+const DOMINANT_SHARE = 0.5;
+const PERFORMER_ALLOW_SHARE = 0.05;
 
 /** Board rules version; cached boards built under other rules are rebuilt. */
-export const RULES = 5;
+export const RULES = 6;
 
 function sleep(ms, signal) {
   if (signal) signal.throwIfAborted();
@@ -125,16 +144,25 @@ async function fetchRetry(url, init) {
   }
 }
 
-async function api(params, signal) {
+// One anonymous CORS GET to an Action API, in formatversion=2 JSON. HTTP and API errors throw.
+async function actionApi(endpoint, name, params, signal) {
   const query = new URLSearchParams(Object.assign({}, params, { format: 'json', formatversion: '2', origin: '*' }));
-  const res = await fetchRetry(API + '?' + query.toString(), {
+  const res = await fetchRetry(endpoint + '?' + query.toString(), {
     headers: { 'Api-User-Agent': USER_AGENT },
     signal: signal
   });
-  if (!res.ok) throw new Error('Wikipedia API HTTP ' + res.status);
+  if (!res.ok) throw new Error(name + ' API HTTP ' + res.status);
   const data = await res.json();
   if (data.error) throw new Error(data.error.info || data.error.code);
   return data;
+}
+
+function api(params, signal) {
+  return actionApi(API, 'Wikipedia', params, signal);
+}
+
+function wikidata(params, signal) {
+  return actionApi(WIKIDATA, 'Wikidata', params, signal);
 }
 
 /**
@@ -186,9 +214,10 @@ function urlTitle(url) {
   return title || null;
 }
 
-// Page title a link in parsed HTML points to, or null for links off en.wikipedia.org/wiki/. Hrefs resolve against
-// the /wiki/ base because the parsers differ: '/wiki/X', './X', and absolute URLs all occur.
-function titleFromHref(href) {
+// Page title a link in parsed HTML points to, with underscores as spaces, and whether the href names a section of it,
+// or null for links off en.wikipedia.org/wiki/. Hrefs resolve against the /wiki/ base because the parsers differ:
+// '/wiki/X#Y', './X#Y', and absolute URLs all occur.
+function hrefTarget(href) {
   let url;
   try {
     url = new URL(href, WIKI_BASE);
@@ -197,7 +226,15 @@ function titleFromHref(href) {
   }
   // Red links carry ?action=edit&redlink=1, and no plain article link has a query.
   if (url.hostname !== 'en.wikipedia.org' || url.search) return null;
-  return urlTitle(url);
+  const title = urlTitle(url);
+  // A bare '#' leaves hash empty, so it names no section.
+  return title ? { title: title, fragment: url.hash !== '' } : null;
+}
+
+// Page title a link in parsed HTML points to, or null, as hrefTarget gives it.
+function titleFromHref(href) {
+  const target = hrefTarget(href);
+  return target ? target.title : null;
 }
 
 /**
@@ -434,6 +471,59 @@ function leadLink(entry, links) {
   return around.otherLinks === 0 ? link : null;
 }
 
+// The row's lead link from its cells in `cols`, given as `cells` and `links`: the lead link of the first cell that
+// holds any of the links, or null.
+function rowLead(cells, links) {
+  const cell = cells.find(function (c) { return links.some(function (a) { return c.contains(a); }); });
+  return leadLink(cell, links.filter(function (a) { return cell.contains(a); }));
+}
+
+// Each data row's cells in `cols` and their article links, skipping cells a rowspan or colspan already gave an
+// earlier row, so a spanning cell counts once.
+function columnRows(layout, lastHeader, table, cols) {
+  const seenCells = new Set();
+  const out = [];
+  layout.rows.forEach(function (row, r) {
+    if (r <= lastHeader || isHeaderRow(row)) return;
+    const cells = [];
+    let links = [];
+    cols.forEach(function (c) {
+      const cell = layout.grid[r][c];
+      if (!cell || seenCells.has(cell)) return;
+      seenCells.add(cell);
+      cells.push(cell);
+      links = links.concat(articleLinks(cell, table));
+    });
+    out.push({ cells: cells, links: links });
+  });
+  return out;
+}
+
+// Data rows whose cells in `cols` give a lead link.
+function leadCount(layout, lastHeader, table, cols) {
+  return columnRows(layout, lastHeader, table, cols).filter(function (row) {
+    return row.links.length > 0 && rowLead(row.cells, row.links) !== null;
+  }).length;
+}
+
+// A table's item columns: those headed with a list noun, unless a different column headed with a name or title gives
+// at least NAME_MIN_LEADS lead links and NAME_LEAD_RATIO times as many; else the name columns; else the column that
+// holds most rows' first link outside role columns. The link fallback never competes.
+function itemColumns(layout, header, table, nouns) {
+  const lastHeader = header.length ? header[header.length - 1] : -1;
+  const noun = nounColumns(layout.grid, header, nouns);
+  const name = nameColumns(layout.grid, header);
+  if (noun.length && name.length && name.join() !== noun.join()) {
+    const nameLeads = leadCount(layout, lastHeader, table, name);
+    if (nameLeads >= NAME_MIN_LEADS && nameLeads >= NAME_LEAD_RATIO * leadCount(layout, lastHeader, table, noun)) {
+      return name;
+    }
+  }
+  if (noun.length) return noun;
+  if (name.length) return name;
+  return linkColumn(layout, lastHeader + 1, table, roleColumns(layout.grid, header));
+}
+
 // Maps each candidate link to its group, one table row or list item, or to -1. Only a group's lead link joins it,
 // and after resolution that link becomes the group's default-valid item when it is an article.
 function itemGroups(doc, title) {
@@ -446,8 +536,7 @@ function itemGroups(doc, title) {
   function addGroup(cells, links) {
     if (!links.length) return;
     const group = next++;
-    const cell = cells.find(function (c) { return links.some(function (a) { return c.contains(a); }); });
-    const lead = leadLink(cell, links.filter(function (a) { return cell.contains(a); }));
+    const lead = rowLead(cells, links);
     if (lead && !groups.has(lead)) groups.set(lead, group);
     links.forEach(function (a) { if (!groups.has(a)) groups.set(a, -1); });
   }
@@ -458,23 +547,8 @@ function itemGroups(doc, title) {
     const layout = tableGrid(table);
     const header = headerRows(layout.rows);
     const lastHeader = header.length ? header[header.length - 1] : -1;
-    let itemCols = nounColumns(layout.grid, header, nouns);
-    if (!itemCols.length) itemCols = nameColumns(layout.grid, header);
-    if (!itemCols.length) itemCols = linkColumn(layout, lastHeader + 1, table, roleColumns(layout.grid, header));
-    const seenCells = new Set();
-    layout.rows.forEach(function (row, r) {
-      if (r <= lastHeader || isHeaderRow(row)) return;
-      const cells = [];
-      let links = [];
-      itemCols.forEach(function (c) {
-        const cell = layout.grid[r][c];
-        if (!cell || seenCells.has(cell)) return;
-        seenCells.add(cell);
-        cells.push(cell);
-        links = links.concat(articleLinks(cell, table));
-      });
-      addGroup(cells, links);
-    });
+    const itemCols = itemColumns(layout, header, table, nouns);
+    columnRows(layout, lastHeader, table, itemCols).forEach(function (row) { addGroup(row.cells, row.links); });
   });
 
   doc.querySelectorAll('li').forEach(function (li) {
@@ -487,26 +561,54 @@ function itemGroups(doc, title) {
   return groups;
 }
 
+// Text collapsed to single spaces and trimmed.
+function collapse(text) {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+// The links that sit under a non-entry heading: the nearest h2 before the link, the nearest h3 since that h2, or the
+// nearest h4 since that h3. With edit links disabled, a heading's text is its textContent.
+function asideLinks(doc) {
+  const aside = new Set();
+  let under = [false, false, false];
+  doc.querySelectorAll('h2, h3, h4, ' + LINK).forEach(function (el) {
+    const level = ['H2', 'H3', 'H4'].indexOf(el.tagName);
+    if (level === -1) {
+      if (under.includes(true)) aside.add(el);
+      return;
+    }
+    // A heading resets the levels below it; h5 and h6 never count.
+    under = under.slice(0, level).concat(NON_ENTRY_HEADING.test(collapse(el.textContent)), false, false).slice(0, 3);
+  });
+  return aside;
+}
+
 /**
  * Article-namespace candidate links from a list page's HTML, in document order.
  * @param {string} html parse.text from the Action API
  * @param {string} title the list page's title, whose head nouns pick table columns
- * @returns {Array<{title: string, alias: string, group: number}>} group is -1 for non-item links
+ * @returns {Array<{title: string, group: number, text: string, fragment: boolean, aside: boolean}>} group is the row
+ *   or list item the link leads, or -1 for non-item links; text is the link's visible text with whitespace collapsed;
+ *   fragment is true when the href names a section of its target; aside is true when the link sits under a non-entry
+ *   heading, which leaves its group as it is
  */
 function extractLinks(html, title) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const cutoff = findCutoff(doc);
   const groups = itemGroups(doc, title);
+  const aside = asideLinks(doc);
   const links = [];
   doc.querySelectorAll(LINK).forEach(function (a) {
     if (a.closest(SKIP)) return;
     if (cutoff && (cutoff.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
-    const href = titleFromHref(a.getAttribute('href'));
-    if (!href) return;
+    const target = hrefTarget(a.getAttribute('href'));
+    if (!target) return;
     links.push({
-      title: href,
-      alias: a.textContent.replace(/\s+/g, ' ').trim(),
-      group: groups.has(a) ? groups.get(a) : -1
+      title: target.title,
+      group: groups.has(a) ? groups.get(a) : -1,
+      text: collapse(a.textContent),
+      fragment: target.fragment,
+      aside: aside.has(a)
     });
   });
   return links;
@@ -517,8 +619,11 @@ function extractLinks(html, title) {
  * @param {Array<string>} titles
  * @param {function(number, number)} [onProgress] called with (batches done, total batches)
  * @param {AbortSignal} [signal]
- * @returns {Promise<Map<string, {title: string, description: string, disambig: boolean, categories: Array<string>}|null>>}
- *   null for missing pages and non-article namespaces; categories exclude hidden maintenance categories
+ * @returns {Promise<Map<string, {title: string, pageid: number, description: string, disambig: boolean,
+ *   wikibase: string|undefined, categories: Array<string>, section: boolean}|null>>}
+ *   null for missing pages and non-article namespaces; wikibase is the page's Wikidata item ID; categories exclude
+ *   hidden maintenance categories; section is true when the asked title is a redirect whose last hop lands on a
+ *   section of its target
  */
 async function resolveTitles(titles, onProgress, signal) {
   const unique = Array.from(new Set(titles));
@@ -536,13 +641,13 @@ async function resolveTitles(titles, onProgress, signal) {
         titles: batch.join('|'),
         redirects: '1',
         prop: 'description|pageprops|categories',
-        ppprop: 'disambiguation',
+        ppprop: 'disambiguation|wikibase_item',
         clshow: '!hidden',
         cllimit: 'max'
       }, cont), signal);
       const q = data.query || {};
       (q.normalized || []).forEach(function (n) { normalized.set(n.from, n.to); });
-      (q.redirects || []).forEach(function (r) { redirects.set(r.from, r.to); });
+      (q.redirects || []).forEach(function (r) { redirects.set(r.from, r); });
       (q.pages || []).forEach(function (p) {
         const prev = pages.get(p.title) || { categories: [] };
         pages.set(p.title, Object.assign(prev, p, {
@@ -554,7 +659,12 @@ async function resolveTitles(titles, onProgress, signal) {
     }
     batch.forEach(function (title) {
       let name = normalized.get(title) || title;
-      for (let hops = 0; redirects.has(name) && hops < 5; hops++) name = redirects.get(name);
+      let section = false;
+      for (let hops = 0; redirects.has(name) && hops < 5; hops++) {
+        const hop = redirects.get(name);
+        section = Boolean(hop.tofragment);
+        name = hop.to;
+      }
       const page = pages.get(name);
       if (!page || page.missing || page.invalid || page.ns !== 0) {
         result.set(title, null);
@@ -562,9 +672,12 @@ async function resolveTitles(titles, onProgress, signal) {
       }
       result.set(title, {
         title: page.title,
+        pageid: page.pageid,
         description: page.description ?? '',
         disambig: Object.hasOwn(page.pageprops, 'disambiguation'),
-        categories: page.categories
+        wikibase: page.pageprops.wikibase_item,
+        categories: page.categories,
+        section: section
       });
     });
     if (onProgress) onProgress(start / BATCH + 1, total);
@@ -624,7 +737,8 @@ function newItem(page) {
     item: false,
     outlier: false,
     valid: false,
-    offList: false
+    offList: false,
+    reason: null
   };
 }
 
@@ -637,66 +751,310 @@ function categoryKey(name) {
   return words[words.length - 1];
 }
 
+// Singular of a lowercased word, as far as English plurals go: words of three letters or fewer stay as they are.
+function singular(word) {
+  if (word.length <= 3) return word;
+  if (/(x|ch|sh|ss|z)es$/.test(word)) return word.slice(0, -2);
+  if (word.endsWith('ies')) return word.slice(0, -3) + 'y';
+  if (word.endsWith('s') && !word.endsWith('ss')) return word.slice(0, -1);
+  return word;
+}
+
+// Lowercased words of a text, without accents, minor words or plurals, split at anything not a letter or digit.
+function contentWords(text) {
+  return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').split(/[^\p{L}\p{N}]+/u).filter(function (w) {
+    return w && !MINOR_WORDS.has(w);
+  }).map(singular);
+}
+
+// A title without one trailing parenthetical: Diamond for Diamond (gemstone).
+function bareTitle(title) {
+  return title.replace(/\s*\([^()]*\)\s*$/, '');
+}
+
+// Whether a link's text and a title name the same thing as far as their words go: one word set holds the other. One
+// trailing parenthetical drops from each first, and an empty set nests with anything.
+function wordsNest(text, title) {
+  const a = contentWords(bareTitle(text));
+  const b = contentWords(bareTitle(title));
+  function within(words, others) { return words.every(function (w) { return others.includes(w); }); }
+  return within(a, b) || within(b, a);
+}
+
+/**
+ * Why a lead link does not make its target an item, or null when it does. A section link whose text and target title
+ * do not nest names something inside the target ('section link'); a link under a non-entry heading names something
+ * beside the list ('side section').
+ * @param {{text: string, fragment: boolean, aside: boolean}} link from extractLinks
+ * @param {{title: string, section: boolean}} target the link's resolution
+ * @returns {string|null}
+ */
+function setAside(link, target) {
+  if ((link.fragment || target.section) && !wordsNest(link.text, target.title)) return 'section link';
+  return link.aside ? 'side section' : null;
+}
+
+// Sorted unique content words of a whole text, parentheticals included, joined by spaces.
+function topicWords(text) {
+  return Array.from(new Set(contentWords(text))).sort().join(' ');
+}
+
+// The category among `categories` named after a title: the first whose topic words equal the whole title's, else the
+// first whose topic words equal the title's without its trailing parenthetical, or null.
+function categoryNamedFor(categories, title) {
+  const topics = [topicWords(title)];
+  if (bareTitle(title) !== title) topics.push(topicWords(bareTitle(title)));
+  for (const topic of topics) {
+    const found = categories.find(function (c) { return topicWords(c.replace(/^Category:/, '')) === topic; });
+    if (found) return found;
+  }
+  return null;
+}
+
+// The category named after an entry, or null: Category:Roller coasters for Roller coaster, Category:Gemini in
+// astrology for Gemini (astrology), Category:Diamond for Diamond (gemstone).
+function ownCategory(entry) {
+  return categoryNamedFor(entry.categories, entry.title);
+}
+
+/**
+ * The categories named after the outliers among a list's candidates, whose parents can lift them.
+ * @param {Array<object>} items from candidatesFromLinks
+ * @returns {Array<string>} unique category titles, in item order
+ */
+function ownCategories(items) {
+  const found = new Set();
+  items.forEach(function (e) {
+    if (!e.outlier) return;
+    const own = ownCategory(e);
+    if (own) found.add(own);
+  });
+  return Array.from(found);
+}
+
+/**
+ * The visible parent categories of categories, 50 a request, following continue.
+ * @param {Array<string>} categories canonical category titles; none makes no request
+ * @param {function(string, number, number)} onProgress (step label, batches done, total batches), as 'Category
+ *   parents'
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<Map<string, Array<string>>>} every title asked for to its parent category titles, none when the
+ *   page is missing; hidden maintenance categories are left out
+ */
+async function categoryParents(categories, onProgress, signal) {
+  const unique = Array.from(new Set(categories));
+  const result = new Map(unique.map(function (c) { return [c, []]; }));
+  const total = Math.ceil(unique.length / BATCH);
+  for (let start = 0; start < unique.length; start += BATCH) {
+    onProgress('Category parents', start / BATCH, total);
+    const batch = unique.slice(start, start + BATCH);
+    const asked = new Map(batch.map(function (c) { return [c, c]; }));
+    let cont = {};
+    while (cont) {
+      const data = await api(Object.assign({
+        action: 'query',
+        titles: batch.join('|'),
+        prop: 'categories',
+        clshow: '!hidden',
+        cllimit: 'max'
+      }, cont), signal);
+      const q = data.query || {};
+      (q.normalized || []).forEach(function (n) { if (asked.has(n.from)) asked.set(n.to, asked.get(n.from)); });
+      (q.pages || []).forEach(function (p) {
+        const key = asked.get(p.title);
+        if (key === undefined) return;
+        result.get(key).push(...(p.categories || []).map(function (c) { return c.title; }));
+      });
+      cont = data.continue || null;
+    }
+  }
+  if (total) onProgress('Category parents', total, total);
+  return result;
+}
+
+/**
+ * Performer claims from a wbgetentities response with props=claims. Missing items, deprecated statements, and novalue
+ * or somevalue snaks give nothing.
+ * @param {{entities?: object}} response
+ * @returns {Map<string, Array<{property: string, id: string}>>} keyed by the requested item ID, which a redirected
+ *   item also answers to
+ */
+function claimTargets(response) {
+  const targets = new Map();
+  Object.entries(response.entities ?? {}).forEach(function ([key, entity]) {
+    if (Object.hasOwn(entity, 'missing')) return;
+    const found = [];
+    [PERFORMER].forEach(function (property) {
+      (entity.claims?.[property] ?? []).forEach(function (statement) {
+        const snak = statement.mainsnak;
+        const id = snak?.datavalue?.value?.id;
+        if (statement.rank === 'deprecated' || snak?.snaktype !== 'value' || typeof id !== 'string') return;
+        found.push({ property: property, id: id });
+      });
+    });
+    targets.set(key, found);
+  });
+  return targets;
+}
+
+/**
+ * The performer claims of Wikidata items, 50 a wbgetentities request.
+ * @param {Array<string>} ids item IDs; none makes no request
+ * @param {function(string, number, number)} onProgress (step label, batches done, total batches), as 'Wikidata
+ *   claims'
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<Map<string, Array<{property: string, id: string}>>>} every ID asked for to its targets, none for
+ *   an item Wikidata leaves out or reports missing
+ */
+async function entryClaims(ids, onProgress, signal) {
+  const found = new Map(ids.map(function (id) { return [id, []]; }));
+  const total = Math.ceil(ids.length / BATCH);
+  for (let i = 0; i < total; i++) {
+    onProgress('Wikidata claims', i, total);
+    const batch = ids.slice(i * BATCH, (i + 1) * BATCH);
+    const data = await wikidata({ action: 'wbgetentities', ids: batch.join('|'), props: 'claims' }, signal);
+    claimTargets(data).forEach(function (targets, id) { found.set(id, targets); });
+  }
+  if (total) onProgress('Wikidata claims', total, total);
+  return found;
+}
+
+// Whether a title names another list or the list's own subject, which are never its entries.
+function foreignTitle(entryTitle, title) {
+  const name = entryTitle.toLowerCase().replace(/\s*\(.*\)$/, '');
+  return /^Lists? of /.test(entryTitle) || sameNoun(titleSubject(title), name) ||
+    headNouns(title).some(function (noun) { return sameNoun(noun, name); });
+}
+
+// The KINDS patterns that any of the categories match.
+function kindsOf(categories) {
+  return KINDS.filter(function (kind) { return categories.some(function (c) { return kind.test(c); }); });
+}
+
 // Clears `item` on entries that cannot be the list's own entries: other lists, the list's own subject, and people,
-// countries or US states on a list mostly of something else.
+// countries or US states on a list mostly of something else. An entry refused by its title also loses its reason.
 function dropForeignItems(entries, title) {
-  const nouns = headNouns(title);
-  const subject = titleSubject(title);
   entries.forEach(function (e) {
-    const name = e.title.toLowerCase().replace(/\s*\(.*\)$/, '');
-    if (/^Lists? of /.test(e.title) || sameNoun(subject, name) ||
-      nouns.some(function (noun) { return sameNoun(noun, name); })) e.item = false;
+    if (foreignTitle(e.title, title)) {
+      e.item = false;
+      e.reason = null;
+    }
   });
   const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
   if (seeds.length < PROFILE_MIN_ITEMS) return;
   KINDS.forEach(function (kind) {
-    function isKind(e) { return e.categories.some(function (c) { return kind.test(c); }); }
+    function isKind(e) { return kindsOf(e.categories).includes(kind); }
     if (seeds.filter(isKind).length / seeds.length >= KIND_MIN_SHARE) return;
     entries.forEach(function (e) { if (e.item && isKind(e)) e.item = false; });
   });
 }
 
 /**
- * Keep the links that resemble the list's own items. A link's typicality sums, over its category heads, the share
- * of items carrying each head, and is compared with the median item's. Items far below it start unchecked as
- * outliers; other links below half of it are dropped.
- * @param {Array<object>} entries board entries with `item` flags and `categoryKeys`
- * @returns {Array<object>} entries to keep; all of them when the list is too small or its items share nothing
+ * The list's typicality profile, from its items. A page's typicality sums, over its unique category heads, the share
+ * of items carrying each head that at least two items carry.
+ * @param {Array<object>} entries board entries with `item`, `disambig` and `categories`
+ * @returns {{score: function(Array<string>): number, median: number}|null} `score` takes category titles; null when
+ *   the list has under PROFILE_MIN_ITEMS items or its median item's typicality is 0
  */
-function fitToItems(entries) {
+function typicalityProfile(entries) {
   const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
-  if (seeds.length < PROFILE_MIN_ITEMS) return entries;
+  if (seeds.length < PROFILE_MIN_ITEMS) return null;
   const counts = new Map();
   seeds.forEach(function (e) {
-    e.categoryKeys.forEach(function (key) { counts.set(key, (counts.get(key) ?? 0) + 1); });
+    new Set(e.categories.map(categoryKey)).forEach(function (key) { counts.set(key, (counts.get(key) ?? 0) + 1); });
   });
-  function typicality(e) {
-    return e.categoryKeys.reduce(function (sum, key) {
+  function score(categories) {
+    return Array.from(new Set(categories.map(categoryKey))).reduce(function (sum, key) {
       const n = counts.get(key) ?? 0;
       return n >= 2 ? sum + n / seeds.length : sum;
     }, 0);
   }
-  const scores = seeds.map(typicality).sort(function (a, b) { return a - b; });
+  const scores = seeds.map(function (e) { return score(e.categories); }).sort(function (a, b) { return a - b; });
   const median = scores[Math.floor(scores.length / 2)];
-  if (!median) return entries;
+  return median ? { score: score, median: median } : null;
+}
+
+/**
+ * Keep the links that resemble the list's own items. Items whose typicality is under OUTLIER_SCORE of the median
+ * item's start unchecked as outliers, unless the category named after them has parents whose heads, added to their
+ * own, lift them to the cut. Entries with a reason are kept; other links under EXTRA_SCORE of the median are dropped.
+ * @param {Array<object>} entries board entries with `item` flags, `reason` and `categories`
+ * @param {object|null} profile from typicalityProfile
+ * @param {Map<string, Array<string>>} [parents] category title to its parent category titles, from categoryParents
+ * @returns {Array<object>} entries to keep; all of them when there is no profile
+ */
+function fitToItems(entries, profile, parents = new Map()) {
+  if (!profile) return entries;
+  // The parents only lift an outlier; the seeds' counts and the median never see them.
+  function inherits(e) {
+    const own = ownCategory(e);
+    if (!own || !parents.has(own)) return false;
+    return profile.score(e.categories.concat(parents.get(own))) / profile.median >= OUTLIER_SCORE;
+  }
   return entries.filter(function (e) {
-    const ratio = typicality(e) / median;
+    const ratio = profile.score(e.categories) / profile.median;
     if (e.item) {
-      e.outlier = ratio < OUTLIER_SCORE;
+      e.outlier = ratio < OUTLIER_SCORE && !inherits(e);
       return true;
     }
-    return ratio >= EXTRA_SCORE;
+    return e.reason !== null || ratio >= EXTRA_SCORE;
+  });
+}
+
+/**
+ * Dominant performer: on a list where most items with Wikidata performers share one, an item with only rare other
+ * performers is someone else's work, a cover or a guest spot, and becomes an outlier with the reason 'other
+ * performer'. Items that are disambiguation pages never count; outliers count toward the shares but are left as they
+ * are.
+ * @param {Array<object>} entries board entries with `item`, `outlier`, `disambig` and `wikibase`, changed in place
+ * @param {Map<string, Array<{property: string, id: string}>>} claims from entryClaims; an item it lacks has no
+ *   performers
+ */
+function demoteOtherPerformers(entries, claims) {
+  function performers(e) {
+    const found = (e.wikibase && claims.get(e.wikibase)) || [];
+    return Array.from(new Set(found.filter(function (c) { return c.property === PERFORMER; }).map(function (c) {
+      return c.id;
+    })));
+  }
+  const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
+  const have = seeds.filter(function (e) { return performers(e).length > 0; });
+  if (!have.length || have.length < PERFORMER_MIN_SHARE * seeds.length) return;
+  const counts = new Map();
+  have.forEach(function (e) {
+    performers(e).forEach(function (id) { counts.set(id, (counts.get(id) ?? 0) + 1); });
+  });
+  // Two performers can tie only at DOMINANT_SHARE or more each, where either one keeps the same items.
+  let top = null;
+  counts.forEach(function (n, id) { if (top === null || n > counts.get(top)) top = id; });
+  if (counts.get(top) / have.length < DOMINANT_SHARE) return;
+  entries.forEach(function (e) {
+    if (!e.item || e.outlier || e.disambig) return;
+    const own = performers(e);
+    if (!own.length || own.includes(top)) return;
+    if (own.some(function (id) { return counts.get(id) / have.length >= PERFORMER_ALLOW_SHARE; })) return;
+    e.outlier = true;
+    e.reason = 'other performer';
   });
 }
 
 /**
  * Board candidates from a list page's links and their resolutions: deduped, flagged as items, and fitted to the list.
+ * A group's lead link makes its target an item unless it is a section link naming something inside its target or sits
+ * under a non-entry heading; the entry then keeps that `reason` unless another lead link makes it an item. Outliers
+ * are lifted by their own category's parents, then other performers' works are demoted. Each candidate keeps its
+ * resolution's `wikibase` and `categories` until finishEntry drops them.
  * @param {string} title the list page's canonical title
- * @param {Array<{title: string, alias: string, group: number}>} links from extractLinks
+ * @param {Array<{title: string, group: number, text: string, fragment: boolean, aside: boolean}>} links from
+ *   extractLinks
  * @param {Map<string, object|null>} resolved from resolveTitles
- * @returns {{items: Array<object>, dropped: number}}
+ * @param {{parents?: Map<string, Array<string>>, claims?: Map<string, Array<{property: string, id: string}>>}}
+ *   [known] parents from categoryParents and claims from entryClaims; the rule that reads each map does nothing
+ *   without it
+ * @returns {{items: Array<object>, dropped: number}} each item has a `reason`: 'section link', 'side section' or
+ *   'other performer' when a rule left it unchecked, else null; entries with a reason are always kept
  */
-function candidatesFromLinks(title, links, resolved) {
+function candidatesFromLinks(title, links, resolved, known = {}) {
   const byTitle = new Map();
   const claimedGroups = new Set();
   links.forEach(function (link) {
@@ -704,31 +1062,53 @@ function candidatesFromLinks(title, links, resolved) {
     if (!target || target.title === title) return;
     let entry = byTitle.get(target.title);
     if (!entry) {
-      entry = newItem(target);
-      entry.categories = target.categories;
-      entry.categoryKeys = Array.from(new Set(target.categories.map(categoryKey)));
+      entry = Object.assign(newItem(target), { wikibase: target.wikibase, categories: target.categories });
       byTitle.set(target.title, entry);
     }
     addAlias(entry, link.title);
-    addAlias(entry, link.alias);
-    if (link.group !== -1 && !claimedGroups.has(link.group)) {
-      claimedGroups.add(link.group);
+    addAlias(entry, link.text);
+    if (link.group === -1 || claimedGroups.has(link.group)) return;
+    claimedGroups.add(link.group);
+    const reason = setAside(link, target);
+    if (reason === null) {
       entry.item = true;
+      entry.reason = null;
+    } else if (!entry.item && entry.reason === null) {
+      entry.reason = reason;
     }
   });
 
   const all = Array.from(byTitle.values());
   dropForeignItems(all, title);
-  const items = fitToItems(all);
-  all.forEach(function (e) {
-    delete e.categories;
-    delete e.categoryKeys;
-  });
+  const items = fitToItems(all, typicalityProfile(all), known.parents);
+  if (known.claims) demoteOtherPerformers(items, known.claims);
   return { items: items, dropped: all.length - items.length };
 }
 
 /**
- * Board candidates before pageviews, for a fetched list page.
+ * What the entry rules read beyond the list page and its links: the parents of the outliers' own categories and the
+ * items' Wikidata claims. When Wikidata fails, the board builds without `claims`, so without the rule that reads them.
+ * @param {{items: Array<object>}} first from candidatesFromLinks without `known`
+ * @param {function(string, number, number)} onProgress (step label, done, total)
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{parents: Map, claims?: Map}>} `known` for candidatesFromLinks
+ */
+async function fetchKnown(first, onProgress, signal) {
+  const known = { parents: await categoryParents(ownCategories(first.items), onProgress, signal) };
+  const ids = Array.from(new Set(first.items.filter(function (e) { return e.item && !e.disambig && e.wikibase; })
+    .map(function (e) { return e.wikibase; })));
+  try {
+    known.claims = await entryClaims(ids, onProgress, signal);
+  } catch (err) {
+    if (signal && signal.aborted) throw err;
+    console.log('Wikidata claims failed; skipping the performer rule', err);
+  }
+  return known;
+}
+
+/**
+ * Board candidates before pageviews, for a fetched list page. Candidates are decided twice: once to find the outliers'
+ * own categories and the items' Wikidata items, and again with what fetchKnown learned about them.
  * @param {{title: string, html: string}} page from fetchPage
  * @param {function(string, number, number)} onProgress (step label, done, total)
  * @param {AbortSignal} [signal]
@@ -740,20 +1120,32 @@ async function collectCandidates(page, onProgress, signal) {
   const resolved = await resolveTitles(links.map(function (l) { return l.title; }), function (done, total) {
     onProgress('Resolving titles', done, total);
   }, signal);
-  const candidates = candidatesFromLinks(page.title, links, resolved);
+  const first = candidatesFromLinks(page.title, links, resolved);
+  const known = await fetchKnown(first, onProgress, signal);
+  const candidates = candidatesFromLinks(page.title, links, resolved, known);
   const all = candidates.items.length + candidates.dropped;
   console.log('Kept ' + candidates.items.length + ' of ' + all + ' candidates');
   return candidates;
 }
 
 /**
- * Build a board: page HTML → links → canonical titles → pageviews (one request at a time).
+ * Turn a candidate into a board entry by dropping the fields only the entry rules read.
+ * @param {object} item a candidate from candidatesFromLinks, changed in place
+ */
+function finishEntry(item) {
+  delete item.wikibase;
+  delete item.categories;
+}
+
+/**
+ * Build a board: page HTML → links → canonical titles → candidates → pageviews (one request at a time).
  * @param {string} title page to build from
  * @param {{from: string, to: string}} period pageview months, inclusive
  * @param {function(string, number, number)} onProgress (step label, done, total)
  * @param {AbortSignal} [signal]
  * @param {function(string): object|null} [cached] returns a cached board for a canonical title, or null
- * @returns {Promise<{title: string, period: object, items: Array, dropped: number}>} the cached board on a hit
+ * @returns {Promise<{title: string, period: object, items: Array, dropped: number}>} the cached board on a hit; an
+ *   item's `reason` is 'section link', 'side section' or 'other performer' when a rule left it unchecked, else null
  */
 export async function buildBoard(title, period, onProgress, signal, cached) {
   onProgress('Fetching page', 0, 0);
@@ -775,6 +1167,7 @@ export async function buildBoard(title, period, onProgress, signal, cached) {
     }
   }
   onProgress('Pageviews', items.length, items.length);
+  items.forEach(finishEntry);
   // Items whose views failed to load start unchecked so a false 0 cannot score.
   items.forEach(function (item) { item.valid = item.item && !item.outlier && !item.disambig && !item.error; });
   return { title: page.title, period: period, items: items, dropped: candidates.dropped };
