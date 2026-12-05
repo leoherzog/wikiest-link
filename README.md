@@ -37,9 +37,11 @@ The scoreboard never shows the board or would-be points, and unpicked answers ap
 
 ## Which links make the board
 
-The first link to an article in each list item counts as an entry, and so does the first in each table row's item column. The item column is the one headed Name or Title, or else the column holding most rows' first link. Only tables with a header cell supply entries, and lists and tables inside infoboxes, galleries, and figures supply none. These rules work the same on any list page.
+Each list item and each table row's item column supplies at most one entry: its first link to an article, when that link starts its line and ends the entry or meets a separator such as a dash, comma or parenthesis. Plain trailing words are allowed when the entry holds no other link, but "Cream of potato" never counts as Potato. The item column is the one headed with the list's own noun, such as Film on a list of films, then the one headed Name or Title, or else the column holding most rows' first link, passing over columns headed with a role such as Artist, Country or Director. Only tables with a header cell supply entries, and lists and tables inside infoboxes, galleries, and figures supply none. These rules work the same on any list page.
 
 Some links never reach the board. Everything after the first end-matter heading, such as See also, References, or External links, is skipped, as are links in navboxes, sidebars, hatnotes, reference lists, and maintenance or portal boxes. Red links, links back to the page, and links outside the article namespace are skipped too.
+
+Other lists never count as entries, and neither does the article on the list's own subject, such as Biscuit on a list of biscuits and cookies. People, countries and US states count only on lists where at least a quarter of the entries are the same kind.
 
 The app then compares every remaining link's Wikipedia categories with the categories the page's own entries share. Entries that look out of place, such as a country in a list of physicists, start unchecked, as do disambiguation pages and entries whose pageviews failed to load. Related links stay as unchecked extras. Unrelated links, such as actors on a list of musicals, are left off the board, and live lookup still finds them during play. Filtering needs at least five entries that are not disambiguation pages, and is skipped when those entries share no categories.
 

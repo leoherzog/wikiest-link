@@ -23,15 +23,41 @@ const NOT_ITEMS = '.infobox, .gallery, figure, .thumb';
 const END_SECTIONS = ['see also', 'notes', 'references', 'citations', 'sources', 'bibliography',
   'further reading', 'external links'];
 const NAME_HEADER = /\b(name|title)s?\b/i;
+// Header words that name a role or attribute of a row rather than its subject. The fallback column skips them.
+const ROLE_HEADER = /\b(artists?|bands?|brands?|manufacturers?|makers?|compan(y|ies)|studios?|labels?|publishers?|developers?|producers?|produced|directors?|directed|writers?|written|screenplay|story|composers?|composed|lyricists?|performers?|performed|actors?|actress(es)?|cast|portrayed|voiced|played|hosts?|hosted|networks?|channels?|stations?|nominees?|category|countr(y|ies)|nations?|nationality|states?|regions?|locations?|origin|birthplace|genre|platforms?)\b/i;
 const NAMESPACE = /^(file|image|media|category|template|help|wikipedia|wp|portal|special|talk|user|module|draft|mediawiki|timedtext)( talk)?:/i;
+// A list title's qualifier clause, so "List of airlines of the United States" has the subject "airlines".
+const TITLE_QUALIFIER = /\s(of|in|by|on|from|with|for|at|to|that|who|which)\s.*$/i;
+const STOPWORDS = new Set(['and', 'or', 'the', 'a', 'an', 'list', 'lists']);
+// Text before an entry's link on its line may hold only quotes, brackets, numbering and bullets.
+const LEAD_OK = /^[\s"'“‘(\[\d.–—\-:•*†‡#]*$/;
+// Text after an entry's link must end the entry, open a parenthetical, footnote or separator, start a new line, or
+// give an alternate name, as in "Lipizzan or Lipizzaner".
+const TRAIL_OK = /^\s*($|[\n(\[,;:–—\-\/†*‡"'’”)]|\.(\s|$)|(or|aka|a\.k\.a\.|also known as)\s)/;
+// A plain name and an open parenthesis, as in "Sumac (", whose italic link is the scientific name.
+const SCI_LEAD = /^[^()\n]*\($/;
+// A quoted title and an opening quoted parenthesis, as in "Bóg się rodzi" (", whose link is the translated title.
+const QUOTED_LEAD = /^\s*["“][^"”\n]+["”]\s*\(\s*["“]$/;
+// Markup whose text is not part of an entry's visible name.
+const HIDDEN = 'sup, style, script, .sortkey, .flagicon, [style*="display:none"], [style*="display: none"]';
+// Nested structures whose text is not the entry's own name, unless the entry's link sits inside them.
+const NESTED = 'ul, ol, dl, table, div';
+// Categories that mark people, countries and US states. Lists mostly of something else never take them as items.
+const KINDS = [
+  /^Category:(\d{3,4}s? (births|deaths)|Living people|Possibly living people)$/,
+  /^Category:(Member states of the United Nations|Countries in (Africa|Asia|Europe|Oceania|North America|South America))$/,
+  /^Category:(States of the United States|Territories of the United States|Insular areas of the United States)$/
+];
 // Typicality thresholds, as a share of the median item's typicality: items below the first start unchecked,
 // other links below the second are left off the board. Lists with fewer items than the minimum are not filtered.
 const OUTLIER_SCORE = 0.25;
 const EXTRA_SCORE = 0.5;
 const PROFILE_MIN_ITEMS = 5;
+// A kind of item from KINDS stays an item only when at least this share of the list's items are that kind.
+const KIND_MIN_SHARE = 0.25;
 
 /** Board rules version; cached boards built under other rules are rebuilt. */
-export const RULES = 3;
+export const RULES = 4;
 
 function sleep(ms, signal) {
   if (signal) signal.throwIfAborted();
@@ -236,11 +262,55 @@ function headerRows(rows) {
   return first === -1 ? [] : [first];
 }
 
-// Every grid column under the first Name/Title header cell, so a header spanning columns covers them all.
-function nameColumns(grid, header) {
+// Header cell text without footnotes, TemplateStyles blocks and "(s)" plural markers.
+function headerText(cell) {
+  const copy = cell.cloneNode(true);
+  copy.querySelectorAll('sup, style, script').forEach(function (el) { el.remove(); });
+  return copy.textContent.replace(/\(s\)/g, '').replace(/\s+/g, ' ').trim();
+}
+
+// A list title's subject, lowercased: "List of airlines of the United States" gives "airlines".
+function titleSubject(title) {
+  return title.replace(/^Lists? of\s+/i, '').replace(TITLE_QUALIFIER, '').toLowerCase();
+}
+
+/**
+ * Head nouns of a list title's subject: the last word of each coordinated part, so "biscuits and cookies" gives
+ * both and "popular Christmas singles" gives "singles".
+ * @param {string} title list article title
+ * @returns {Array<string>} lowercased, in title order
+ */
+function headNouns(title) {
+  return titleSubject(title).split(/\s+(?:and|or|&)\s+/).map(function (part) {
+    const words = part.split(/[^\p{L}\p{N}'’-]+/u).filter(function (w) { return w && !STOPWORDS.has(w); });
+    return words[words.length - 1];
+  }).filter(Boolean);
+}
+
+// Whether two lowercased words are the same noun, singular or plural.
+function sameNoun(a, b) {
+  function forms(w) {
+    const out = [w, w + 's', w + 'es'];
+    if (w.endsWith('y')) out.push(w.slice(0, -1) + 'ies');
+    if (w.endsWith('s')) out.push(w.slice(0, -1));
+    if (w.endsWith('es')) out.push(w.slice(0, -2));
+    if (w.endsWith('ies')) out.push(w.slice(0, -3) + 'y');
+    return out;
+  }
+  return a === b || forms(a).includes(b) || forms(b).includes(a);
+}
+
+// A header names a noun when its first word is that noun: "Film" and "Mountain name" do, "Total parks" does not.
+function headerHasNoun(cell, noun) {
+  const words = headerText(cell).toLowerCase().split(/[^\p{L}\p{N}'’-]+/u).filter(Boolean);
+  return words.length > 0 && sameNoun(words[0], noun);
+}
+
+// Every grid column under the first header cell that `test` accepts, so a header spanning columns covers them all.
+function matchColumns(grid, header, test) {
   for (let h = 0; h < header.length; h++) {
     const cells = grid[header[h]];
-    const match = cells.find(function (cell) { return cell && NAME_HEADER.test(cell.textContent); });
+    const match = cells.find(function (cell) { return cell && test(cell); });
     if (match) {
       const cols = [];
       cells.forEach(function (cell, c) { if (cell === match) cols.push(c); });
@@ -250,13 +320,37 @@ function nameColumns(grid, header) {
   return [];
 }
 
+// Columns under a header naming one of the list's head nouns, trying the title's own head noun first.
+function nounColumns(grid, header, nouns) {
+  for (let i = nouns.length - 1; i >= 0; i--) {
+    const cols = matchColumns(grid, header, function (cell) { return headerHasNoun(cell, nouns[i]); });
+    if (cols.length) return cols;
+  }
+  return [];
+}
+
+function nameColumns(grid, header) {
+  return matchColumns(grid, header, function (cell) { return NAME_HEADER.test(cell.textContent); });
+}
+
+// Columns whose header, in any header row, names a role.
+function roleColumns(grid, header) {
+  const cols = new Set();
+  header.forEach(function (h) {
+    grid[h].forEach(function (cell, c) { if (cell && ROLE_HEADER.test(headerText(cell))) cols.add(c); });
+  });
+  return cols;
+}
+
 // The column holding each row's first article link in most rows, so one unlinked row cannot borrow a neighbor.
-function linkColumn(layout, start, table) {
+// Columns in `skip` are passed over.
+function linkColumn(layout, start, table, skip) {
   const counts = [];
   for (let r = start; r < layout.rows.length; r++) {
     if (isHeaderRow(layout.rows[r])) continue;
     const cells = layout.grid[r];
     for (let c = 0; c < cells.length; c++) {
+      if (skip.has(c)) continue;
       if (cells[c] && articleLinks(cells[c], table).length) {
         counts[c] = (counts[c] || 0) + 1;
         break;
@@ -270,11 +364,72 @@ function linkColumn(layout, start, table) {
   return best === -1 ? [] : [best];
 }
 
-// Maps each candidate item link to its group (one table row or list item). After resolution,
-// the first link in a group that is an article becomes that group's default-valid item.
-function itemGroups(doc) {
+// Visible text of `entry` before and after `link`, skipping hidden markup and nested lists or tables, and the
+// number of other links on the way. A <br> or a nested list item breaks the line.
+function textAround(entry, link) {
+  let before = '';
+  let after = '';
+  let seen = false;
+  let otherLinks = 0;
+  function add(text) {
+    if (seen) after += text;
+    else before += text;
+  }
+  function walk(node) {
+    if (node === link) {
+      seen = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      add(node.data);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node !== entry && !node.contains(link) && (node.matches(HIDDEN) || node.matches(NESTED))) return;
+    if (node.tagName === 'BR') {
+      add('\n');
+      return;
+    }
+    if (node.tagName === 'LI' && node !== entry) add('\n');
+    if (node.tagName === 'A' && node !== link && titleFromHref(node.getAttribute('href') || '')) otherLinks++;
+    for (let child = node.firstChild; child; child = child.nextSibling) walk(child);
+  }
+  walk(entry);
+  return { before: before, after: after, otherLinks: otherLinks };
+}
+
+// The link that names an entry: its first article link, when the link starts its line and a separator or nothing
+// follows, or plain words follow and the entry holds no other link. A link in the parenthetical after a plain name
+// also counts when it is italic, a scientific name, or quoted after a quoted name, a translated title.
+function leadLink(entry, links) {
+  const link = links[0];
+  const around = textAround(entry, link);
+  const line = around.before.slice(around.before.lastIndexOf('\n') + 1);
+  const italic = link.closest('i');
+  const paren = (SCI_LEAD.test(line) && italic !== null && entry.contains(italic)) || QUOTED_LEAD.test(line);
+  if (!LEAD_OK.test(line) && !paren) return null;
+  if (TRAIL_OK.test(around.after)) return link;
+  if (paren && /^[^()\n]*\)/.test(around.after)) return link;
+  return around.otherLinks === 0 ? link : null;
+}
+
+// Maps each candidate link to its group, one table row or list item, or to -1. Only a group's lead link joins it,
+// and after resolution that link becomes the group's default-valid item when it is an article.
+function itemGroups(doc, title) {
   const groups = new Map();
+  const nouns = headNouns(title);
   let next = 0;
+
+  // The lead link of the first cell that has links joins a new group; the others are marked -1 so a later list
+  // item cannot claim them.
+  function addGroup(cells, links) {
+    if (!links.length) return;
+    const group = next++;
+    const cell = cells.find(function (c) { return links.some(function (a) { return c.contains(a); }); });
+    const lead = leadLink(cell, links.filter(function (a) { return cell.contains(a); }));
+    if (lead && !groups.has(lead)) groups.set(lead, group);
+    links.forEach(function (a) { if (!groups.has(a)) groups.set(a, -1); });
+  }
 
   doc.querySelectorAll('table').forEach(function (table) {
     if (table.closest(SKIP) || table.closest(NOT_ITEMS)) return;
@@ -282,21 +437,22 @@ function itemGroups(doc) {
     const layout = tableGrid(table);
     const header = headerRows(layout.rows);
     const lastHeader = header.length ? header[header.length - 1] : -1;
-    let itemCols = nameColumns(layout.grid, header);
-    if (!itemCols.length) itemCols = linkColumn(layout, lastHeader + 1, table);
+    let itemCols = nounColumns(layout.grid, header, nouns);
+    if (!itemCols.length) itemCols = nameColumns(layout.grid, header);
+    if (!itemCols.length) itemCols = linkColumn(layout, lastHeader + 1, table, roleColumns(layout.grid, header));
     const seenCells = new Set();
     layout.rows.forEach(function (row, r) {
       if (r <= lastHeader || isHeaderRow(row)) return;
+      const cells = [];
       let links = [];
       itemCols.forEach(function (c) {
         const cell = layout.grid[r][c];
         if (!cell || seenCells.has(cell)) return;
         seenCells.add(cell);
+        cells.push(cell);
         links = links.concat(articleLinks(cell, table));
       });
-      if (!links.length) return;
-      const group = next++;
-      links.forEach(function (a) { groups.set(a, group); });
+      addGroup(cells, links);
     });
   });
 
@@ -304,32 +460,30 @@ function itemGroups(doc) {
     if (li.closest(SKIP) || li.closest(NOT_ITEMS)) return;
     const cell = li.closest('td, th');
     if (cell && cell.closest('table').querySelector('th')) return;
-    const group = next++;
-    articleLinks(li, li).forEach(function (a) {
-      if (!groups.has(a)) groups.set(a, group);
-    });
+    addGroup([li], articleLinks(li, li));
   });
 
   return groups;
 }
 
 /**
- * Article-namespace candidate links from a page's HTML, in document order.
+ * Article-namespace candidate links from a list page's HTML, in document order.
  * @param {string} html parse.text from the Action API
+ * @param {string} title the list page's title, whose head nouns pick table columns
  * @returns {Array<{title: string, alias: string, group: number}>} group is -1 for non-item links
  */
-function extractLinks(html) {
+function extractLinks(html, title) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const cutoff = findCutoff(doc);
-  const groups = itemGroups(doc);
+  const groups = itemGroups(doc, title);
   const links = [];
   doc.querySelectorAll(LINK).forEach(function (a) {
     if (a.closest(SKIP)) return;
     if (cutoff && (cutoff.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
-    const title = titleFromHref(a.getAttribute('href'));
-    if (!title) return;
+    const href = titleFromHref(a.getAttribute('href'));
+    if (!href) return;
     links.push({
-      title: title,
+      title: href,
       alias: a.textContent.replace(/\s+/g, ' ').trim(),
       group: groups.has(a) ? groups.get(a) : -1
     });
@@ -462,6 +616,25 @@ function categoryKey(name) {
   return words[words.length - 1];
 }
 
+// Clears `item` on entries that cannot be the list's own entries: other lists, the list's own subject, and people,
+// countries or US states on a list mostly of something else.
+function dropForeignItems(entries, title) {
+  const nouns = headNouns(title);
+  const subject = titleSubject(title);
+  entries.forEach(function (e) {
+    const name = e.title.toLowerCase().replace(/\s*\(.*\)$/, '');
+    if (/^Lists? of /.test(e.title) || sameNoun(subject, name) ||
+      nouns.some(function (noun) { return sameNoun(noun, name); })) e.item = false;
+  });
+  const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
+  if (seeds.length < PROFILE_MIN_ITEMS) return;
+  KINDS.forEach(function (kind) {
+    function isKind(e) { return e.categories.some(function (c) { return kind.test(c); }); }
+    if (seeds.filter(isKind).length / seeds.length >= KIND_MIN_SHARE) return;
+    entries.forEach(function (e) { if (e.item && isKind(e)) e.item = false; });
+  });
+}
+
 /**
  * Keep the links that resemble the list's own items. A link's typicality sums, over its category heads, the share
  * of items carrying each head, and is compared with the median item's. Items far below it start unchecked as
@@ -496,27 +669,22 @@ function fitToItems(entries) {
 }
 
 /**
- * Board candidates before pageviews: links resolved, deduped, flagged as items, and fitted to the list.
- * @param {{title: string, html: string}} page from fetchPage
- * @param {function(string, number, number)} onProgress (step label, done, total)
- * @param {AbortSignal} [signal]
- * @returns {Promise<{items: Array<object>, dropped: number}>}
+ * Board candidates from a list page's links and their resolutions: deduped, flagged as items, and fitted to the list.
+ * @param {string} title the list page's canonical title
+ * @param {Array<{title: string, alias: string, group: number}>} links from extractLinks
+ * @param {Map<string, object|null>} resolved from resolveTitles
+ * @returns {{items: Array<object>, dropped: number}}
  */
-async function collectCandidates(page, onProgress, signal) {
-  const links = extractLinks(page.html);
-  console.log('Extracted ' + links.length + ' links from ' + page.title);
-  const resolved = await resolveTitles(links.map(function (l) { return l.title; }), function (done, total) {
-    onProgress('Resolving titles', done, total);
-  }, signal);
-
+function candidatesFromLinks(title, links, resolved) {
   const byTitle = new Map();
   const claimedGroups = new Set();
   links.forEach(function (link) {
     const target = resolved.get(link.title);
-    if (!target || target.title === page.title) return;
+    if (!target || target.title === title) return;
     let entry = byTitle.get(target.title);
     if (!entry) {
       entry = newItem(target);
+      entry.categories = target.categories;
       entry.categoryKeys = Array.from(new Set(target.categories.map(categoryKey)));
       byTitle.set(target.title, entry);
     }
@@ -529,10 +697,32 @@ async function collectCandidates(page, onProgress, signal) {
   });
 
   const all = Array.from(byTitle.values());
+  dropForeignItems(all, title);
   const items = fitToItems(all);
-  items.forEach(function (e) { delete e.categoryKeys; });
-  console.log('Kept ' + items.length + ' of ' + all.length + ' candidates');
+  all.forEach(function (e) {
+    delete e.categories;
+    delete e.categoryKeys;
+  });
   return { items: items, dropped: all.length - items.length };
+}
+
+/**
+ * Board candidates before pageviews, for a fetched list page.
+ * @param {{title: string, html: string}} page from fetchPage
+ * @param {function(string, number, number)} onProgress (step label, done, total)
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<{items: Array<object>, dropped: number}>}
+ */
+async function collectCandidates(page, onProgress, signal) {
+  const links = extractLinks(page.html, page.title);
+  console.log('Extracted ' + links.length + ' links from ' + page.title);
+  const resolved = await resolveTitles(links.map(function (l) { return l.title; }), function (done, total) {
+    onProgress('Resolving titles', done, total);
+  }, signal);
+  const candidates = candidatesFromLinks(page.title, links, resolved);
+  const all = candidates.items.length + candidates.dropped;
+  console.log('Kept ' + candidates.items.length + ' of ' + all + ' candidates');
+  return candidates;
 }
 
 /**
