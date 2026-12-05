@@ -381,6 +381,7 @@ function itemTags(item, pickedBy) {
   if (item.offList) tags.push('off-list');
   if (item.reason) tags.push(REASON_TAGS[item.reason]);
   else if (item.outlier) tags.push('unlike the other items');
+  if (item.also) tags.push('listed as ' + item.also);
   if (item.disambig) tags.push('disambiguation');
   if (item.error) tags.push('pageviews failed');
   else if (item.noData) tags.push('no pageview data');
@@ -909,9 +910,10 @@ function lookupFailed(controller, err) {
   renderLookup();
 }
 
-// The live board entry for a looked-up title, so undo and reloads never leave a stale label.
+// The live board entry for a looked-up title, so undo and reloads never leave a stale label. An entry that stands
+// for its main article also answers to the article the list links.
 function boardEntry(round, title) {
-  return round.items.find(function (i) { return i.title === title; }) || null;
+  return round.items.find(function (i) { return i.title === title || i.also === title; }) || null;
 }
 
 function lookupHeading(lk, round) {
@@ -923,8 +925,8 @@ function lookupHeading(lk, round) {
     case 'notarticle': return lk.selected + ' is not an article.';
     case 'error': return 'Lookup failed: ' + lk.error;
   }
-  if (pickedTitles(round).has(entry.title)) return 'Already picked this round: counts as a miss';
   const onBoard = boardEntry(round, entry.title);
+  if (pickedTitles(round).has((onBoard || entry).title)) return 'Already picked this round: counts as a miss';
   if (!onBoard) return 'Not on the board: your ruling';
   return onBoard.valid ? 'On the board' : 'On the board but unchecked: your ruling';
 }

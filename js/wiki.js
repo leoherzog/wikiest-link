@@ -66,6 +66,14 @@ const KINDS = [
 const OUTLIER_SCORE = 0.25;
 const EXTRA_SCORE = 0.5;
 const PROFILE_MIN_ITEMS = 5;
+// Longest lead link text asked about as a main article's title.
+const MAX_MAIN_TEXT = 100;
+// The fewest items, and the least share of them, that must carry one of a main article's categories other than its
+// own.
+const MAIN_SHARED_ITEMS = 2;
+const MAIN_SHARED_SHARE = 0.02;
+// A trailing parenthetical holding a year, as in Dumbo (2019 film), marks one of several works of one name.
+const DATED_QUALIFIER = /\([^()]*\b\d{4}\b[^()]*\)\s*$/;
 // A kind of item from KINDS stays an item only when at least this share of the list's items are that kind.
 const KIND_MIN_SHARE = 0.25;
 // Words that never count when comparing a link's text with its target's title, or a title with a category's name.
@@ -73,6 +81,8 @@ const MINOR_WORDS = new Set(['the', 'a', 'an', 'of', 'and', 'or', 'in', 'on', 'f
   'di', 'von', 'van', 's']);
 // The Wikidata property whose shared value marks a list of one performer's works.
 const PERFORMER = 'P175';
+// The Wikidata property that marks a taxon, which never moves to a broader main article.
+const PARENT_TAXON = 'P171';
 // The dominant performer rule applies when PERFORMER_MIN_SHARE of the items have performers and one performer is on
 // DOMINANT_SHARE of those. An item whose performers are all on under PERFORMER_ALLOW_SHARE of them then starts
 // unchecked. Its own performer is one of them, so that takes more than 1 / PERFORMER_ALLOW_SHARE items with performers.
@@ -81,7 +91,7 @@ const DOMINANT_SHARE = 0.5;
 const PERFORMER_ALLOW_SHARE = 0.05;
 
 /** Board rules version; cached boards built under other rules are rebuilt. */
-export const RULES = 6;
+export const RULES = 7;
 
 function sleep(ms, signal) {
   if (signal) signal.throwIfAborted();
@@ -873,8 +883,8 @@ async function categoryParents(categories, onProgress, signal) {
 }
 
 /**
- * Performer claims from a wbgetentities response with props=claims. Missing items, deprecated statements, and novalue
- * or somevalue snaks give nothing.
+ * Performer and parent taxon claims from a wbgetentities response with props=claims. Missing items, deprecated
+ * statements, and novalue or somevalue snaks give nothing.
  * @param {{entities?: object}} response
  * @returns {Map<string, Array<{property: string, id: string}>>} keyed by the requested item ID, which a redirected
  *   item also answers to
@@ -884,7 +894,7 @@ function claimTargets(response) {
   Object.entries(response.entities ?? {}).forEach(function ([key, entity]) {
     if (Object.hasOwn(entity, 'missing')) return;
     const found = [];
-    [PERFORMER].forEach(function (property) {
+    [PERFORMER, PARENT_TAXON].forEach(function (property) {
       (entity.claims?.[property] ?? []).forEach(function (statement) {
         const snak = statement.mainsnak;
         const id = snak?.datavalue?.value?.id;
@@ -898,7 +908,7 @@ function claimTargets(response) {
 }
 
 /**
- * The performer claims of Wikidata items, 50 a wbgetentities request.
+ * The performer and parent taxon claims of Wikidata items, 50 a wbgetentities request.
  * @param {Array<string>} ids item IDs; none makes no request
  * @param {function(string, number, number)} onProgress (step label, batches done, total batches), as 'Wikidata
  *   claims'
@@ -953,15 +963,18 @@ function dropForeignItems(entries, title) {
  * The list's typicality profile, from its items. A page's typicality sums, over its unique category heads, the share
  * of items carrying each head that at least two items carry.
  * @param {Array<object>} entries board entries with `item`, `disambig` and `categories`
- * @returns {{score: function(Array<string>): number, median: number}|null} `score` takes category titles; null when
- *   the list has under PROFILE_MIN_ITEMS items or its median item's typicality is 0
+ * @returns {{score: function(Array<string>): number, median: number, carriers: function(string): number,
+ *   size: number}|null} `score` takes category titles, `carriers` gives how many items carry a category, and `size`
+ *   is the count of items; null when the list has under PROFILE_MIN_ITEMS items or its median item's typicality is 0
  */
 function typicalityProfile(entries) {
   const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
   if (seeds.length < PROFILE_MIN_ITEMS) return null;
   const counts = new Map();
+  const carried = new Map();
   seeds.forEach(function (e) {
     new Set(e.categories.map(categoryKey)).forEach(function (key) { counts.set(key, (counts.get(key) ?? 0) + 1); });
+    new Set(e.categories).forEach(function (c) { carried.set(c, (carried.get(c) ?? 0) + 1); });
   });
   function score(categories) {
     return Array.from(new Set(categories.map(categoryKey))).reduce(function (sum, key) {
@@ -971,7 +984,8 @@ function typicalityProfile(entries) {
   }
   const scores = seeds.map(function (e) { return score(e.categories); }).sort(function (a, b) { return a - b; });
   const median = scores[Math.floor(scores.length / 2)];
-  return median ? { score: score, median: median } : null;
+  function carriers(category) { return carried.get(category) ?? 0; }
+  return median ? { score: score, median: median, carriers: carriers, size: seeds.length } : null;
 }
 
 /**
@@ -1001,18 +1015,133 @@ function fitToItems(entries, profile, parents = new Map()) {
   });
 }
 
+// Titles that may name an item's main article: its title without its trailing parenthetical, then the texts of the
+// lead links that made it an item, unique and in that order. A title with a dated parenthetical names none.
+function mainNames(entry, texts) {
+  if (DATED_QUALIFIER.test(entry.title)) return [];
+  const names = [];
+  if (bareTitle(entry.title) !== entry.title) names.push(bareTitle(entry.title));
+  (texts.get(entry) ?? []).forEach(function (text) {
+    if (text.toLowerCase() !== entry.title.toLowerCase() && !names.includes(text)) names.push(text);
+  });
+  return names;
+}
+
+// How an item's title already names the list's kind of thing, which a main article it names may not be: 'qualifier'
+// when a word of its trailing parenthetical is a word of the list's title, as Curious George (TV series) on List of
+// American animated television series; 'rest' when the words its title holds beyond the main article's end in one of
+// the list's head nouns, as Meatball sandwich on List of sandwiches; else null.
+function listKindIn(entryTitle, mainTitle, title) {
+  const listWords = contentWords(title);
+  const qualifier = /\(([^()]*)\)\s*$/.exec(entryTitle);
+  if (qualifier && contentWords(qualifier[1]).some(function (w) { return listWords.includes(w); })) return 'qualifier';
+  const mainWords = contentWords(mainTitle);
+  const rest = contentWords(bareTitle(entryTitle)).filter(function (w) { return !mainWords.includes(w); });
+  const heads = headNouns(title).flatMap(contentWords);
+  return rest.length > 0 && heads.includes(rest[rest.length - 1]) ? 'rest' : null;
+}
+
+// Whether a title appears in another as whole words, in any case: The Sims in List of The Sims video games.
+function namedIn(name, title) {
+  const at = title.toLowerCase().indexOf(name.toLowerCase());
+  const word = /[\p{L}\p{N}]/u;
+  return at >= 0 && !word.test(title.charAt(at - 1)) && !word.test(title.charAt(at + name.length));
+}
+
+/**
+ * Main articles: an item filed under the category named after another article it names stands for that article. The
+ * item names it by its title without its parenthetical or by its lead link's text: Diamond for Diamond (gemstone) in
+ * Category:Diamond. The main article must be an article with no parenthetical, not be another list, the list's
+ * subject, named in the list's title, or another item, and be named so by this item alone. It must also reach
+ * OUTLIER_SCORE of the median by its own categories, carry a category other than its own that MAIN_SHARED_ITEMS items
+ * and MAIN_SHARED_SHARE of them carry, and be of no KINDS the item is not, while the item must not be a taxon by its
+ * Wikidata parent taxon or name the list's kind by listKindIn: by the words beyond the main article's, never; by its
+ * parenthetical, only for a main article no less typical than the item. The item then takes its title, page ID,
+ * description, Wikidata item and categories, keeps its own as `via` to restore with restoreLinked, and is not an
+ * outlier. An item with a reason, or with a dated parenthetical such as (2019 film), is left as it is.
+ * @param {Array<object>} items from fitToItems, changed in place
+ * @param {Map<object, Array<string>>} texts each item's lead link texts
+ * @param {Map<string, object|null>} mains resolutions of mainNames' titles, from resolveTitles
+ * @param {object|null} profile from typicalityProfile
+ * @param {string} title the list page's canonical title
+ * @param {Map<string, Array<{property: string, id: string}>>} claims from entryClaims, for the taxon test
+ * @returns {Array<object>} the items, without other links to a main article an item now stands for
+ */
+function promoteMains(items, texts, mains, profile, title, claims) {
+  if (!profile) return items;
+  const taken = new Set(items.filter(function (e) { return e.item; }).map(function (e) { return e.pageid; }));
+  // Typicality reads only category heads, so a namesake can match on one as broad as "games".
+  function sharesCategory(main) {
+    const own = categoryNamedFor(main.categories, main.title);
+    return main.categories.some(function (c) {
+      const n = profile.carriers(c);
+      return c !== own && n >= MAIN_SHARED_ITEMS && n >= MAIN_SHARED_SHARE * profile.size;
+    });
+  }
+  function taxon(e) {
+    return (claims.get(e.wikibase) ?? []).some(function (c) { return c.property === PARENT_TAXON; });
+  }
+  // An item named as the list's kind keeps its place unless its main article is as much the list's kind.
+  function kindAllows(e, main) {
+    const named = listKindIn(e.title, main.title, title);
+    return named === null || (named === 'qualifier' && profile.score(main.categories) >= profile.score(e.categories));
+  }
+  function qualifies(e, main) {
+    if (!main || main.disambig || main.pageid === e.pageid || main.title === title ||
+      bareTitle(main.title) !== main.title || namedIn(main.title, title) || taken.has(main.pageid) ||
+      foreignTitle(main.title, title) || !categoryNamedFor(e.categories, main.title)) return false;
+    return profile.score(main.categories) / profile.median >= OUTLIER_SCORE && sharesCategory(main) &&
+      kindsOf(main.categories).every(function (kind) { return kindsOf(e.categories).includes(kind); }) &&
+      !taxon(e) && kindAllows(e, main);
+  }
+  const claimed = new Map();
+  items.forEach(function (e) {
+    if (!e.item || e.disambig || e.reason !== null) return;
+    const main = mainNames(e, texts).map(function (name) { return mains.get(name); })
+      .find(function (m) { return qualifies(e, m); });
+    if (!main) return;
+    if (!claimed.has(main.pageid)) claimed.set(main.pageid, []);
+    claimed.get(main.pageid).push({ entry: e, main: main });
+  });
+  const merged = new Set();
+  claimed.forEach(function (found, pageid) {
+    // An article two items name covers more than one entry.
+    if (found.length !== 1) return;
+    const { entry, main } = found[0];
+    entry.via = { title: entry.title, pageid: entry.pageid, wikibase: entry.wikibase, description: entry.description,
+      categories: entry.categories, outlier: entry.outlier };
+    Object.assign(entry, { title: main.title, pageid: main.pageid, description: main.description,
+      wikibase: main.wikibase, categories: main.categories, outlier: false });
+    merged.add(pageid);
+  });
+  return items.filter(function (e) { return e.via || !merged.has(e.pageid); });
+}
+
+/**
+ * Undo a main article move for one item: it takes back the linked article's title, page ID, description, Wikidata
+ * item, categories and outlier flag, and loses `via`.
+ * @param {object} item a candidate with `via` from candidatesFromLinks, changed in place
+ */
+function restoreLinked(item) {
+  const { title, pageid, wikibase, description, categories, outlier } = item.via;
+  Object.assign(item, { title, pageid, wikibase, description, categories, outlier });
+  delete item.via;
+}
+
 /**
  * Dominant performer: on a list where most items with Wikidata performers share one, an item with only rare other
  * performers is someone else's work, a cover or a guest spot, and becomes an outlier with the reason 'other
  * performer'. Items that are disambiguation pages never count; outliers count toward the shares but are left as they
  * are.
- * @param {Array<object>} entries board entries with `item`, `outlier`, `disambig` and `wikibase`, changed in place
+ * @param {Array<object>} entries board entries with `item`, `outlier`, `disambig` and `wikibase`, changed in place; an
+ *   item moved to its main article counts the performers of its `via` article
  * @param {Map<string, Array<{property: string, id: string}>>} claims from entryClaims; an item it lacks has no
  *   performers
  */
 function demoteOtherPerformers(entries, claims) {
   function performers(e) {
-    const found = (e.wikibase && claims.get(e.wikibase)) || [];
+    const item = e.via ? e.via.wikibase : e.wikibase;
+    const found = (item && claims.get(item)) || [];
     return Array.from(new Set(found.filter(function (c) { return c.property === PERFORMER; }).map(function (c) {
       return c.id;
     })));
@@ -1042,27 +1171,33 @@ function demoteOtherPerformers(entries, claims) {
  * Board candidates from a list page's links and their resolutions: deduped, flagged as items, and fitted to the list.
  * A group's lead link makes its target an item unless it is a section link naming something inside its target or sits
  * under a non-entry heading; the entry then keeps that `reason` unless another lead link makes it an item. Outliers
- * are lifted by their own category's parents, then other performers' works are demoted. Each candidate keeps its
- * resolution's `wikibase` and `categories` until finishEntry drops them.
+ * are lifted by their own category's parents, items move to their main articles, then other performers' works are
+ * demoted. Each candidate keeps its resolution's `pageid`, `wikibase` and `categories` until finishEntry drops them.
  * @param {string} title the list page's canonical title
  * @param {Array<{title: string, group: number, text: string, fragment: boolean, aside: boolean}>} links from
  *   extractLinks
  * @param {Map<string, object|null>} resolved from resolveTitles
- * @param {{parents?: Map<string, Array<string>>, claims?: Map<string, Array<{property: string, id: string}>>}}
- *   [known] parents from categoryParents and claims from entryClaims; the rule that reads each map does nothing
- *   without it
- * @returns {{items: Array<object>, dropped: number}} each item has a `reason`: 'section link', 'side section' or
- *   'other performer' when a rule left it unchecked, else null; entries with a reason are always kept
+ * @param {{parents?: Map<string, Array<string>>, claims?: Map<string, Array<{property: string, id: string}>>,
+ *   mains?: Map<string, object|null>}} [known] parents from categoryParents, claims from entryClaims, and mains from
+ *   resolveTitles on a previous run's `mainTitles`; the rule that reads each map does nothing without it, and main
+ *   articles need claims too
+ * @returns {{items: Array<object>, dropped: number, mainTitles: Array<string>}} each item has a `reason`: 'section
+ *   link', 'side section' or 'other performer' when a rule left it unchecked, else null; entries with a reason are
+ *   always kept; an item moved to its main article has `via`, the linked article's title, page ID, Wikidata item,
+ *   description, categories and outlier flag; mainTitles are the titles that may name main articles
  */
 function candidatesFromLinks(title, links, resolved, known = {}) {
   const byTitle = new Map();
   const claimedGroups = new Set();
+  const texts = new Map();
   links.forEach(function (link) {
     const target = resolved.get(link.title);
     if (!target || target.title === title) return;
     let entry = byTitle.get(target.title);
     if (!entry) {
-      entry = Object.assign(newItem(target), { wikibase: target.wikibase, categories: target.categories });
+      entry = Object.assign(newItem(target), {
+        pageid: target.pageid, wikibase: target.wikibase, categories: target.categories
+      });
       byTitle.set(target.title, entry);
     }
     addAlias(entry, link.title);
@@ -1073,6 +1208,11 @@ function candidatesFromLinks(title, links, resolved, known = {}) {
     if (reason === null) {
       entry.item = true;
       entry.reason = null;
+      // Only text that can be a page title.
+      if (link.text && link.text.length <= MAX_MAIN_TEXT && !/[#<>[\]{}|]/.test(link.text)) {
+        if (!texts.has(entry)) texts.set(entry, []);
+        texts.get(entry).push(link.text);
+      }
     } else if (!entry.item && entry.reason === null) {
       entry.reason = reason;
     }
@@ -1080,18 +1220,24 @@ function candidatesFromLinks(title, links, resolved, known = {}) {
 
   const all = Array.from(byTitle.values());
   dropForeignItems(all, title);
-  const items = fitToItems(all, typicalityProfile(all), known.parents);
+  const profile = typicalityProfile(all);
+  let items = fitToItems(all, profile, known.parents);
+  const mainTitles = Array.from(new Set(items.filter(function (e) {
+    return e.item && !e.disambig && e.reason === null;
+  }).flatMap(function (e) { return mainNames(e, texts); })));
+  if (known.mains && known.claims) items = promoteMains(items, texts, known.mains, profile, title, known.claims);
   if (known.claims) demoteOtherPerformers(items, known.claims);
-  return { items: items, dropped: all.length - items.length };
+  return { items: items, dropped: all.length - items.length, mainTitles: mainTitles };
 }
 
 /**
- * What the entry rules read beyond the list page and its links: the parents of the outliers' own categories and the
- * items' Wikidata claims. When Wikidata fails, the board builds without `claims`, so without the rule that reads them.
- * @param {{items: Array<object>}} first from candidatesFromLinks without `known`
+ * What the entry rules read beyond the list page and its links: the parents of the outliers' own categories, the
+ * items' Wikidata claims, and the resolutions of the titles that may name main articles. When Wikidata fails, the
+ * board builds without `claims` and `mains`, so without the rules that read them.
+ * @param {{items: Array<object>, mainTitles: Array<string>}} first from candidatesFromLinks without `known`
  * @param {function(string, number, number)} onProgress (step label, done, total)
  * @param {AbortSignal} [signal]
- * @returns {Promise<{parents: Map, claims?: Map}>} `known` for candidatesFromLinks
+ * @returns {Promise<{parents: Map, claims?: Map, mains?: Map}>} `known` for candidatesFromLinks
  */
 async function fetchKnown(first, onProgress, signal) {
   const known = { parents: await categoryParents(ownCategories(first.items), onProgress, signal) };
@@ -1101,14 +1247,19 @@ async function fetchKnown(first, onProgress, signal) {
     known.claims = await entryClaims(ids, onProgress, signal);
   } catch (err) {
     if (signal && signal.aborted) throw err;
-    console.log('Wikidata claims failed; skipping the performer rule', err);
+    console.log('Wikidata claims failed; skipping the performer and main article rules', err);
+    return known;
   }
+  known.mains = await resolveTitles(first.mainTitles, function (done, total) {
+    onProgress('Resolving main articles', done, total);
+  }, signal);
   return known;
 }
 
 /**
  * Board candidates before pageviews, for a fetched list page. Candidates are decided twice: once to find the outliers'
- * own categories and the items' Wikidata items, and again with what fetchKnown learned about them.
+ * own categories, the items' Wikidata items and the titles that may name main articles, and again with what
+ * fetchKnown learned about them.
  * @param {{title: string, html: string}} page from fetchPage
  * @param {function(string, number, number)} onProgress (step label, done, total)
  * @param {AbortSignal} [signal]
@@ -1129,23 +1280,35 @@ async function collectCandidates(page, onProgress, signal) {
 }
 
 /**
- * Turn a candidate into a board entry by dropping the fields only the entry rules read.
+ * Turn a candidate into a board entry: an item that stands for its main article names the linked article in `also`
+ * and its aliases, and the fields only the entry rules read are dropped.
  * @param {object} item a candidate from candidatesFromLinks, changed in place
  */
 function finishEntry(item) {
+  if (item.via) {
+    item.also = item.via.title;
+    const own = normKey(item.title);
+    item.aliases = item.aliases.filter(function (a) { return normKey(a) !== own; });
+    addAlias(item, item.also);
+  }
+  delete item.via;
+  delete item.pageid;
   delete item.wikibase;
   delete item.categories;
 }
 
 /**
- * Build a board: page HTML → links → canonical titles → candidates → pageviews (one request at a time).
+ * Build a board: page HTML → links → canonical titles → candidates → pageviews (one request at a time). An item that
+ * stands for its main article takes that article's views, unless the linked article has more, when the item goes back
+ * to its linked article and that article's views.
  * @param {string} title page to build from
  * @param {{from: string, to: string}} period pageview months, inclusive
  * @param {function(string, number, number)} onProgress (step label, done, total)
  * @param {AbortSignal} [signal]
  * @param {function(string): object|null} [cached] returns a cached board for a canonical title, or null
  * @returns {Promise<{title: string, period: object, items: Array, dropped: number}>} the cached board on a hit; an
- *   item's `reason` is 'section link', 'side section' or 'other performer' when a rule left it unchecked, else null
+ *   item's `reason` is 'section link', 'side section' or 'other performer' when a rule left it unchecked, else null,
+ *   and its `also` is the title of the article the list links when the item stands for that article's main article
  */
 export async function buildBoard(title, period, onProgress, signal, cached) {
   onProgress('Fetching page', 0, 0);
@@ -1158,7 +1321,11 @@ export async function buildBoard(title, period, onProgress, signal, cached) {
   for (let i = 0; i < items.length; i++) {
     onProgress('Pageviews', i, items.length);
     try {
-      Object.assign(items[i], await fetchViews(items[i].title, period, signal));
+      const views = await fetchViews(items[i].title, period, signal);
+      const linked = items[i].via ? await fetchViews(items[i].via.title, period, signal) : null;
+      // A main article with fewer views than the linked one is not where the interest is.
+      if (linked && views.views < linked.views) restoreLinked(items[i]);
+      Object.assign(items[i], linked && !items[i].via ? linked : views);
     } catch (err) {
       if (signal && signal.aborted) throw err;
       console.log('Pageviews failed for ' + items[i].title, err);
