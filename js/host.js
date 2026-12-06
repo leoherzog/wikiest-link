@@ -3,7 +3,8 @@
 
 import { $, fmt, icon, ROUND_TYPES } from './dom.js';
 import {
-  load, save, subscribe, defaultState, loadUi, saveUi, getBoard, putBoard, prune, periodLabel, lastTwelveMonths
+  load, save, subscribe, defaultState, loadUi, saveUi, getBoard, hasBoard, putBoard, prune, periodLabel,
+  lastTwelveMonths
 } from './store.js';
 import * as wiki from './wiki.js';
 import {
@@ -24,10 +25,23 @@ const REASON_TAGS = {
   'side section': 'under a side heading',
   'other performer': 'another performer\'s work'
 };
+const MAX_QUEUE = 3;
+// Phases in which Up next exists and its boards build: from the first category search to the last round's end.
+const QUEUE_PHASES = ['setup', 'playing', 'ended'];
+const QUEUE_REST = 'Boards for these build in the background, so each is ready when its round comes. Up to three.';
+
+/**
+ * A category queued in Up next. Boards never live here: ui is saved on every answer keystroke.
+ * @typedef {object} QueueEntry
+ * @property {string} title as queued, then the board's canonical title once one is built or found cached
+ * @property {{from: string, to: string}} period stamped when queued; with title, names the cached board
+ * @property {number} [valid] the valid items on its board, known once a board was read; a label only
+ */
 
 function defaultUi() {
   return {
-    q: '', filter: '', answer: '', sort: 'views:desc', lookup: null, building: null, draft: null, home: false
+    q: '', filter: '', answer: '', sort: 'views:desc', lookup: null, building: null, draft: null, home: false,
+    queue: []
   };
 }
 
@@ -37,14 +51,26 @@ let popupBlocked = false;
 let suggestions = [];
 let searchTimer = 0;
 let messageTimer = 0;
-const controllers = { search: new AbortController(), build: new AbortController(), lookup: new AbortController() };
+const controllers = { search: new AbortController(), lookup: new AbortController(), queue: new AbortController() };
+// The one build in flight: {title, period, controller, label, done, total}, or null.
+let runner = null;
+// Up next entries the runner finished a board for since the page loaded; none is built in the background twice.
+const built = new WeakSet();
+// Up next entry → why its last build failed. A reload forgets it, which retries the entry.
+const failures = new WeakMap();
+let queueSuggestions = [];
+let queueTimer = 0;
+// Set by a click on the Up next summary, so only an opening the host asked for moves focus into the box.
+let summaryClicked = false;
 const boardRows = { review: [], play: [] };
+// The Up next entries behind the rows of #queue-list, in row order, as renderQueue() last drew them.
+let queueRows = [];
 const foldCache = new WeakMap();
 const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
 /**
  * Abort the running request of one kind and start tracking its replacement.
- * @param {string} key 'search', 'build' or 'lookup'
+ * @param {string} key 'search', 'lookup' or 'queue'
  * @returns {AbortController}
  */
 function restart(key) {
@@ -60,6 +86,7 @@ function commit() {
     console.log('Could not save game state', err);
     showMessage('Could not save the game, so the scoreboard will not show this change: ' + err.message);
   }
+  pump();
   render();
 }
 
@@ -195,6 +222,7 @@ function renderSetup() {
   const input = $('category-form').elements.q;
   if (document.activeElement !== input) input.value = ui.q;
   $('build').hidden = !ui.building;
+  if (ui.building) paintProgress();
   $('end-game-setup').hidden = state.rounds.length === 0;
   renderSuggestions();
   renderReview();
@@ -204,23 +232,33 @@ function renderSuggestions() {
   $('suggestions').replaceChildren(...suggestions.map(function (title) { return new Option('', title); }));
 }
 
+// Takes the category box's suggestions from runSuggest.
+function showSuggestions(titles) {
+  suggestions = titles;
+  renderSuggestions();
+}
+
 function looksLikeUrl(text) {
   return /^https?:\/\//i.test(text);
 }
 
-async function runSuggest() {
-  const text = ui.q.trim();
-  const controller = restart('search');
+/**
+ * Suggest titles for a search box, replacing that box's request in flight. A failed search is logged and leaves the
+ * suggestions as they were.
+ * @param {string} key 'search' for the category box or 'queue' for the Up next box
+ * @param {string} text the box's text, trimmed
+ * @param {function(Array<string>)} show receives the titles, none for empty text or a URL
+ */
+async function runSuggest(key, text, show) {
+  const controller = restart(key);
   if (!text || looksLikeUrl(text)) {
-    suggestions = [];
-    renderSuggestions();
+    show([]);
     return;
   }
   try {
     const titles = await wiki.search(text, controller.signal);
     if (controller.signal.aborted) return;
-    suggestions = titles;
-    renderSuggestions();
+    show(titles);
   } catch (err) {
     if (!controller.signal.aborted) console.log('Suggestion search failed', err);
   }
@@ -235,7 +273,7 @@ $('category-form').elements.q.addEventListener('input', function (event) {
     chooseCategory(ui.q);
     return;
   }
-  searchTimer = setTimeout(runSuggest, 300);
+  searchTimer = setTimeout(function () { runSuggest('search', ui.q.trim(), showSuggestions); }, 300);
 });
 
 $('category-form').elements.q.addEventListener('change', function () {
@@ -256,14 +294,22 @@ $('category-form').addEventListener('submit', function (event) {
   chooseCategory(title);
 });
 
+/**
+ * Make a title the board the setup screen waits for. A title already in Up next lends its spelling and period, so a
+ * build in flight for it carries on instead of starting again, and a failed one is tried again.
+ * @param {string} title
+ */
 function chooseCategory(title) {
   clearTimeout(searchTimer);
   controllers.search.abort();
   suggestions = [];
   renderSuggestions();
-  ui.building = { title: title, period: lastTwelveMonths() };
+  const entry = entryNamed(title);
+  ui.building = entry ? { title: entry.title, period: entry.period } : { title: title, period: lastTwelveMonths() };
+  if (entry) failures.delete(entry);
   saveUi(ui);
-  startBuild();
+  pump();
+  render();
 }
 
 function setProgress(label, done, total) {
@@ -278,36 +324,216 @@ function setProgress(label, done, total) {
   }
 }
 
-async function startBuild() {
-  const job = ui.building;
-  if (!job) return;
-  const controller = restart('build');
-  $('build').hidden = false;
-  setProgress('Building board for ' + job.title, 0, 0);
+// Shows the runner's latest step where the host watches it: on the setup screen's bar for the board that screen
+// waits for, else on the Up next line. Writes text and the bar only.
+function paintProgress() {
+  if (runner && ui.building && sameJob(ui.building, runner)) {
+    setProgress(runner.title + ' · ' + runner.label, runner.done, runner.total);
+  } else if (ui.building) {
+    setProgress(ui.building.title + ' · Starting', 0, 0);
+  } else {
+    paintQueue();
+  }
+}
+
+// ---------- Build runner ----------
+
+// The text two spellings of one title share: case, underscores and runs of spaces never tell two titles apart.
+function titleKey(title) {
+  return title.replace(/[\s_]+/g, ' ').trim().toLowerCase();
+}
+
+// Whether two builds are one: the same title, spelled alike, over the same period.
+function sameJob(a, b) {
+  return a.title === b.title && a.period.from === b.period.from && a.period.to === b.period.to;
+}
+
+// The Up next entry for a title, however it is spelled, or undefined.
+function entryNamed(title) {
+  const key = titleKey(title);
+  return ui.queue.find(function (entry) { return titleKey(entry.title) === key; });
+}
+
+// Whether the setup screen is reviewing, or waiting for, a board with this title.
+function onScreen(title) {
+  if (state.phase !== 'setup') return false;
+  const key = titleKey(title);
+  return [ui.draft, ui.building].some(function (job) { return !!job && titleKey(job.title) === key; });
+}
+
+// The Up next entries the host sees, which are the ones MAX_QUEUE counts: all but the category on screen.
+function shownQueue() {
+  return ui.queue.filter(function (entry) { return !onScreen(entry.title); });
+}
+
+// Whether an entry's last build failed and no board for it has turned up since.
+function failed(entry) {
+  return failures.has(entry) && !hasBoard(entry.title, entry.period);
+}
+
+// Whether the runner owes an entry a background build: it has no board, and no build of it finished or failed.
+function needsBuild(entry) {
+  return !failures.has(entry) && !built.has(entry) && !hasBoard(entry.title, entry.period);
+}
+
+// The latest round of this game played on a title, or undefined.
+function playedRound(title) {
+  const key = titleKey(title);
+  return state.rounds.findLast(function (round) { return titleKey(round.title) === key; });
+}
+
+// Puts a board on the setup screen for review, in place of any build that screen waited for. Does not save or render.
+function openDraft(board) {
+  ui.draft = {
+    title: board.title, period: board.period, items: board.items, dropped: board.dropped, type: MARKET, final: false
+  };
+  ui.building = null;
+  ui.filter = '';
+  ui.q = '';
+}
+
+/**
+ * The build the runner should be on: the board the setup screen is waiting for, else the first Up next entry that
+ * still needs one. The category on screen is passed over, because its board is already on the setup screen.
+ * @returns {{title: string, period: object}|null} ui.building, an entry of ui.queue, or null
+ */
+function wanted() {
+  if (ui.building) return ui.building;
+  if (!QUEUE_PHASES.includes(state.phase)) return null;
+  return shownQueue().find(needsBuild) || null;
+}
+
+/**
+ * On the setup screen with nothing chosen, take the first Up next entry that has not failed as this round's
+ * category: its cached board opens for review, or it becomes the board the setup screen waits for, so a build in
+ * flight for it carries on. The entry stays in ui.queue until its round starts.
+ * @returns {boolean} true when it changed ui.draft or ui.building
+ */
+function offerNext() {
+  if (state.phase !== 'setup' || ui.draft || ui.building) return false;
+  const entry = ui.queue.find(function (e) { return !failed(e); });
+  if (!entry) return false;
+  const board = getBoard(entry.title, entry.period);
+  if (board) openDraft(board);
+  else ui.building = { title: entry.title, period: entry.period };
+  saveUi(ui);
+  return true;
+}
+
+/**
+ * Bring Up next and the build runner in line with the game. Safe after any change, and called after every change
+ * to the phase, ui.building, ui.draft or ui.queue. The build in flight is aborted only when it is no longer the one
+ * wanted first. Never renders and never moves focus.
+ * @returns {boolean} true when the setup screen's own content changed, so the caller must render()
+ */
+function pump() {
+  // A phase changed from another window can leave these behind.
+  if (!QUEUE_PHASES.includes(state.phase) && ui.queue.length) ui.queue = [];
+  if (state.phase !== 'setup') ui.building = null;
+  const took = offerNext();
+  const job = wanted();
+  if (runner && (!job || !sameJob(job, runner))) {
+    runner.controller.abort();
+    runner = null;
+  }
+  if (job && !runner) runBuild(job);
+  // Only the board the setup screen waits for may use the whole request budget.
+  if (runner) wiki.setBackground(runner.controller.signal, job !== ui.building);
+  return took;
+}
+
+/**
+ * Build one board as the build in flight, or read it from the cache, and report to boardLanded or buildFailed unless
+ * pump() replaced this build meanwhile. A finished board is cached either way.
+ * @param {{title: string, period: object}} job ui.building or an Up next entry, as wanted() gave it
+ */
+async function runBuild(job) {
+  const mine = {
+    title: job.title, period: job.period, controller: new AbortController(), label: 'Starting', done: 0, total: 0
+  };
+  runner = mine;
+  // buildBoard passes its first request through the throttle before it returns, so the mark cannot wait for pump().
+  wiki.setBackground(mine.controller.signal, job !== ui.building);
+  let board = null;
+  let failure = null;
   try {
-    const board = getBoard(job.title, job.period) ||
-      await wiki.buildBoard(job.title, job.period, setProgress, controller.signal, function (canonical) {
-        return getBoard(canonical, job.period);
-      });
-    putBoard(board);
-    if (controller !== controllers.build || state.phase !== 'setup') return;
-    console.log('Board ready: ' + board.title + ' (' + board.items.length + ' candidates)');
-    ui.draft = {
-      title: board.title, period: board.period, items: board.items, dropped: board.dropped, type: MARKET, final: false
-    };
-    ui.building = null;
-    ui.filter = '';
-    ui.q = '';
-    saveUi(ui);
-    render();
+    // Awaiting the cache hit keeps a build from finishing inside the pump() that started it.
+    board = await (getBoard(mine.title, mine.period) ||
+      wiki.buildBoard(mine.title, mine.period, function (label, done, total) {
+        Object.assign(mine, { label: label, done: done, total: total });
+        if (runner === mine) paintProgress();
+      }, mine.controller.signal, function (canonical) {
+        return getBoard(canonical, mine.period);
+      }));
   } catch (err) {
-    if (controller.signal.aborted) return;
-    console.log('Board build failed', err);
+    failure = err;
+  }
+  // Finished work is kept even when nobody waits for it any more.
+  if (board) putBoard(board);
+  if (runner !== mine) return;
+  runner = null;
+  if (board) boardLanded(mine, board);
+  else buildFailed(mine, failure);
+}
+
+/**
+ * Take in a board the runner finished. The Up next entry it was built for takes the board's canonical title, period
+ * and valid count, and a later entry that turns out to be the same page leaves the list. The setup screen opens the
+ * board when it was waiting for it, which is the only case that renders more than the Up next box.
+ * @param {{title: string, period: object}} job the build, as runBuild started it
+ * @param {object} board
+ */
+function boardLanded(job, board) {
+  console.log('Board ready: ' + board.title + ' (' + board.items.length + ' candidates)');
+  const keys = [titleKey(job.title), titleKey(board.title)];
+  const same = ui.queue.filter(function (entry) { return keys.includes(titleKey(entry.title)); });
+  const keep = same[0];
+  const merged = same.length > 1;
+  if (keep) {
+    keep.title = board.title;
+    keep.period = board.period;
+    keep.valid = board.items.filter(function (item) { return item.valid; }).length;
+    built.add(keep);
+    failures.delete(keep);
+  }
+  if (merged) {
+    ui.queue = ui.queue.filter(function (entry) { return entry === keep || !same.includes(entry); });
+    queueSay('"' + job.title + '" is ' + board.title + ', which is already up next.');
+  }
+  const awaited = !!ui.building && sameJob(ui.building, job);
+  if (awaited) openDraft(board);
+  saveUi(ui);
+  // A board that a full store refused is not ready, and its row says so. An entry that turned out to be the category
+  // on screen stays queued but hidden from the list, so the news says where it went.
+  if (keep && !awaited && !merged && hasBoard(board.title, board.period)) {
+    queueSay(onScreen(keep.title) ? '"' + job.title + '" is ' + board.title + ', which is on screen for this round.'
+      : 'Up next is ready: ' + board.title + '.');
+  }
+  if (pump() || awaited) render();
+  else renderQueue();
+}
+
+/**
+ * Take in a build that failed. Its Up next entry is marked failed, so it is passed over until the host retries it.
+ * The banner shows only when the setup screen was waiting for the board; other failures are Up next news, because
+ * the banner would move the answer box.
+ * @param {{title: string, period: object}} job the build, as runBuild started it
+ * @param {Error} err
+ */
+function buildFailed(job, err) {
+  console.log('Board build failed', err);
+  const entry = entryNamed(job.title);
+  if (entry) failures.set(entry, err.message);
+  const awaited = !!ui.building && sameJob(ui.building, job);
+  if (awaited) {
     showMessage('Could not build a board for "' + job.title + '": ' + err.message);
     ui.building = null;
     saveUi(ui);
-    $('build').hidden = true;
+  } else {
+    queueSay('Up next could not be built: ' + job.title + '. ' + err.message);
   }
+  if (pump() || awaited) render();
+  else renderQueue();
 }
 
 // ---------- Board tables ----------
@@ -463,7 +689,8 @@ function renderReview() {
   $('review').hidden = !draft;
   if (!draft) return;
   $('review-title').textContent = draft.title;
-  $('review-meta').textContent = draft.items.length + ' candidates' +
+  $('review-meta').textContent = (entryNamed(draft.title) ? 'From Up next · ' : '') +
+    draft.items.length + ' candidates' +
     (draft.dropped ? ' · ' + draft.dropped + ' unrelated links left off' : '') +
     ' · English Wikipedia pageviews, ' + periodLabel(draft.period);
   const form = $('round-form');
@@ -550,7 +777,8 @@ $('round-form').addEventListener('submit', function (event) {
   if (!draft) return;
   const top = topItem(draft.items);
   if (startBlocker(top)) return;
-  controllers.build.abort();
+  // The category leaves Up next only now, so a change of mind on the setup screen puts it back in the list.
+  ui.queue = ui.queue.filter(function (e) { return titleKey(e.title) !== titleKey(draft.title); });
   ui.building = null;
   state.rounds.push({
     number: state.rounds.length + 1,
@@ -1013,14 +1241,15 @@ $('toggle-reveal').addEventListener('click', function () {
   commit();
 });
 
-// Finished rounds drop their boards to save storage; only their picks are read again.
+// Finished rounds drop their boards to save storage; only their picks are read again. When Up next put a board on
+// screen, focus goes to its heading and never to "Start round", where a repeated Enter would start it unreviewed.
 $('next-round').addEventListener('click', function () {
   currentRound(state).items = [];
   state.phase = 'setup';
   ui.q = '';
   saveUi(ui);
   commit();
-  $('category-form').elements.q.focus();
+  (ui.draft ? $('review-heading') : $('category-form').elements.q).focus();
 });
 
 $('end-game').addEventListener('click', endGame);
@@ -1028,7 +1257,7 @@ $('end-game').addEventListener('click', endGame);
 function endGame() {
   const round = currentRound(state);
   if (round) round.items = [];
-  controllers.build.abort();
+  ui.queue = [];
   ui.building = null;
   ui.draft = null;
   saveUi(ui);
@@ -1046,6 +1275,308 @@ function renderOver() {
     return row([r.label, name, String(r.total), String(r.finalScore)]);
   }));
 }
+
+// ---------- Up next ----------
+
+// Moves the Up next box into the current phase's slot: closed, except open on the round-over screen, with its note
+// at rest. A phase without a slot leaves the box where it was, hidden with that section.
+function placeQueue() {
+  const slot = $(state.phase).querySelector('[data-queue-slot]');
+  const queue = $('queue');
+  if (!slot || queue.parentNode === slot) return;
+  slot.append(queue);
+  queue.open = state.phase === 'ended';
+  $('queue-note').textContent = QUEUE_REST;
+}
+
+// Writes a node's text only when it differs, so a tick that changes nothing is neither repainted nor read out again.
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+/**
+ * Where a build has got to, for the Up next line and rows. Only the Pageviews step gives a time estimate, from its
+ * entries left at the background rate.
+ * @param {{label: string, done: number, total: number}} run the runner
+ * @returns {string} e.g. '412 of 600 · about 2 min left', 'Resolving titles: 3 of 12' or 'Fetching page'
+ */
+function stepText(run) {
+  if (run.total > 0 && run.label === 'Pageviews') {
+    const mins = (run.total - run.done) / wiki.BACKGROUND_RATE;
+    return run.done + ' of ' + run.total + ' · ' +
+      (mins < 1 ? 'under a minute left' : 'about ' + Math.ceil(mins) + ' min left');
+  }
+  if (run.total > 0) return run.label + ': ' + run.done + ' of ' + run.total;
+  return run.label;
+}
+
+/**
+ * An Up next entry's status: ready, failed, the runner's step, not kept, or waiting, whichever applies first.
+ * @param {QueueEntry} entry
+ * @param {boolean} brief true for the one-line summary, which leaves out the valid count, the failure's reason and
+ *   whether the category was already played
+ * @returns {string}
+ */
+function entryStatus(entry, brief) {
+  let text = 'waiting';
+  if (hasBoard(entry.title, entry.period)) {
+    text = 'ready';
+    if (!brief && typeof entry.valid === 'number') {
+      text += entry.valid ? ' · ' + entry.valid + ' valid' : ' · 0 valid, so this page may not be a list';
+    }
+  } else if (failures.has(entry)) {
+    text = 'could not be built' + (brief ? '' : ': ' + failures.get(entry));
+  } else if (runner && sameJob(entry, runner)) {
+    text = stepText(runner);
+  } else if (built.has(entry)) {
+    text = 'not kept: storage is full';
+  }
+  if (brief) return text;
+  const played = playedRound(entry.title);
+  if (!played) return text;
+  if (played === currentRound(state)) return text + ' · this round\'s category';
+  return text + ' · played in round ' + played.number;
+}
+
+// Refreshes the Up next line and the status of the row being built. Text only, so it is safe on every progress tick:
+// no row is rebuilt and focus never moves.
+function paintQueue() {
+  const shown = shownQueue();
+  const first = shown[0];
+  let status = '';
+  if (first) {
+    const more = shown.length - 1;
+    status = '· ' + entryStatus(first, true);
+    if (more) status += ' · +' + more + ' more';
+    if (more && runner && shown.slice(1).some(function (entry) { return sameJob(entry, runner); })) {
+      status += ', building';
+    }
+  }
+  setText($('queue-head'), first ? first.title : 'nothing queued');
+  setText($('queue-state'), status);
+  const mark = first && failed(first) ? 'failed' : '';
+  if ($('queue').dataset.state !== mark) $('queue').dataset.state = mark;
+  const running = $('queue-list').querySelector('tr[data-running]');
+  const entry = running ? ui.queue[Number(running.dataset.index)] : null;
+  if (entry) setText(running.cells[1], entryStatus(entry, false));
+}
+
+// Focuses the Up next box, or its summary when a full list has disabled the box.
+function focusQueueBox() {
+  const input = $('queue-form').elements.q;
+  (input.disabled ? $('queue').querySelector('summary') : input).focus();
+}
+
+/**
+ * Redraw the Up next rows, the box's limit and what "Next round" will do, then the line. Rows are rebuilt, so a row
+ * button that had focus gets it back: the same button, else its row's Remove, else the Up next box. A box that had
+ * focus when a full list disabled it hands focus to its summary.
+ */
+function renderQueue() {
+  const list = $('queue-list');
+  const active = document.activeElement;
+  const held = list.contains(active) ? active.closest('button[data-act]') : null;
+  // A landing board renames its entry in place, so the held row is found again by its entry, not by its title.
+  const heldEntry = held ? queueRows[Array.from(list.rows).indexOf(held.closest('tr'))] : null;
+  const shown = shownQueue();
+  queueRows = shown;
+  list.replaceChildren(...shown.map(function (entry) {
+    const tr = document.importNode($('tpl-queue-row').content.firstElementChild, true);
+    tr.dataset.index = String(ui.queue.indexOf(entry));
+    if (runner && sameJob(entry, runner)) tr.dataset.running = '';
+    tr.cells[0].textContent = entry.title;
+    tr.cells[1].textContent = entryStatus(entry, false);
+    tr.querySelectorAll('button').forEach(function (button) {
+      button.setAttribute('aria-label', button.getAttribute('aria-label') + ': ' + entry.title);
+    });
+    if (!failed(entry)) tr.querySelector('[data-act="retry"]').remove();
+    return tr;
+  }));
+
+  const full = shown.length >= MAX_QUEUE;
+  const form = $('queue-form');
+  const typing = document.activeElement === form.elements.q;
+  form.elements.q.disabled = full;
+  form.querySelector('button').disabled = full;
+  form.elements.q.placeholder = full ? 'Up next is full' : 'Category for a later round';
+  // A list that filled while the host was in the box disables it, so focus goes to the summary, not to <body>.
+  if (typing && full) focusQueueBox();
+
+  if (held) {
+    const at = shown.indexOf(heldEntry);
+    const tr = at === -1 ? null : list.rows[at];
+    const button = tr && (tr.querySelector('[data-act="' + held.dataset.act + '"]') ||
+      tr.querySelector('[data-act="remove"]'));
+    if (button) button.focus();
+    else focusQueueBox();
+  }
+
+  const next = ui.queue.find(function (entry) { return !failed(entry); });
+  let desc = 'You will choose a category.';
+  if (next) {
+    desc = 'Opens ' + next.title +
+      (hasBoard(next.title, next.period) ? ', ready to review.' : ', which is still building.');
+  }
+  setText($('next-desc'), desc);
+  paintQueue();
+}
+
+// Up next news: shown under its box, and spoken by the live region, which is never moved or hidden.
+function queueSay(text) {
+  $('queue-note').textContent = text;
+  $('queue-live').textContent = text;
+}
+
+// Takes the Up next box's suggestions from runSuggest.
+function showQueueSuggestions(titles) {
+  queueSuggestions = titles;
+  $('queue-suggestions').replaceChildren(...titles.map(function (title) { return new Option('', title); }));
+}
+
+// Empties the Up next box, along with its suggestions and the search for more.
+function clearQueueBox() {
+  $('queue-form').elements.q.value = '';
+  clearTimeout(queueTimer);
+  controllers.queue.abort();
+  showQueueSuggestions([]);
+}
+
+/**
+ * Queue a category in Up next from typed text or a pasted URL, and say what happened in the Up next note. Refused,
+ * with the reason, for a URL that is not an English Wikipedia page, a full list, or a category already on screen or
+ * in the list. On an empty setup screen the new entry is taken as this round's category at once.
+ * @param {string} text a title or URL, trimmed and not empty
+ * @returns {boolean} whether the category was queued
+ */
+function addToQueue(text) {
+  let title;
+  try {
+    title = wiki.titleFromUrl(text) || text;
+  } catch (err) {
+    queueSay(err.message);
+    return false;
+  }
+  if (shownQueue().length >= MAX_QUEUE) {
+    queueSay('Up next is full. Remove one to add another.');
+    return false;
+  }
+  if (onScreen(title)) {
+    queueSay('"' + title + '" is already on screen for this round.');
+    return false;
+  }
+  if (entryNamed(title)) {
+    queueSay('"' + title + '" is already up next.');
+    return false;
+  }
+  const period = lastTwelveMonths();
+  const board = getBoard(title, period);
+  const entry = { title: board ? board.title : title, period: period };
+  if (board) entry.valid = board.items.filter(function (item) { return item.valid; }).length;
+  ui.queue.push(entry);
+  saveUi(ui);
+  const took = pump();
+  if (took && onScreen(entry.title)) {
+    queueSay('Nothing was chosen for this round, so ' + entry.title + ' is on screen for it now.');
+  } else {
+    const played = playedRound(entry.title);
+    let tail = '';
+    if (played === currentRound(state)) tail = ' It is this round\'s category.';
+    else if (played) tail = ' It was round ' + played.number + ' of this game.';
+    queueSay('Added to Up next: ' + entry.title + '.' +
+      (hasBoard(entry.title, entry.period) ? ' Its board is ready.' : '') + tail);
+  }
+  if (took) render();
+  else renderQueue();
+  return true;
+}
+
+/**
+ * Add the Up next box's text to the list, as Enter, the Add button and a picked suggestion all do. A queued category
+ * empties the box, and focus goes back to the answer box during play, with the panel closed; elsewhere it stays in
+ * the Up next box. A refusal leaves the panel open with the text selected.
+ */
+function submitQueue() {
+  const input = $('queue-form').elements.q;
+  const text = input.value.trim();
+  if (!text) return;
+  if (!addToQueue(text)) {
+    input.focus();
+    input.select();
+    return;
+  }
+  clearQueueBox();
+  if (state.phase === 'playing') {
+    $('queue').open = false;
+    $('answer-form').elements.answer.focus();
+  } else {
+    focusQueueBox();
+  }
+}
+
+// The box is uncontrolled: its text lives only in the input, and no render writes it.
+$('queue-form').elements.q.addEventListener('input', function (event) {
+  clearTimeout(queueTimer);
+  // As in the category box, picking a datalist option replaces the text instead of typing it.
+  const picked = event.inputType === 'insertReplacementText' || event.inputType === undefined;
+  if (picked && queueSuggestions.indexOf(event.target.value) !== -1) {
+    submitQueue();
+    return;
+  }
+  queueTimer = setTimeout(function () {
+    runSuggest('queue', $('queue-form').elements.q.value.trim(), showQueueSuggestions);
+  }, 300);
+});
+
+$('queue-form').addEventListener('submit', function (event) {
+  event.preventDefault();
+  submitQueue();
+});
+
+// Escape first clears the box, then closes the panel and hands focus back.
+$('queue-form').elements.q.addEventListener('keydown', function (event) {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  if (event.target.value) {
+    clearQueueBox();
+    return;
+  }
+  $('queue').open = false;
+  (state.phase === 'playing' ? $('answer-form').elements.answer : $('queue').querySelector('summary')).focus();
+});
+
+$('queue').querySelector('summary').addEventListener('click', function () {
+  summaryClicked = true;
+});
+
+// The round-over screen opens the panel by script, which must not take focus from "Next round".
+$('queue').addEventListener('toggle', function (event) {
+  const asked = summaryClicked;
+  summaryClicked = false;
+  if (!asked || !event.target.open) return;
+  $('queue-note').textContent = QUEUE_REST;
+  focusQueueBox();
+});
+
+$('queue-list').addEventListener('click', function (event) {
+  const button = event.target.closest('button[data-act]');
+  const entry = button ? ui.queue[Number(button.closest('tr').dataset.index)] : null;
+  if (!entry) return;
+  const removing = button.dataset.act === 'remove';
+  if (removing) {
+    ui.queue.splice(ui.queue.indexOf(entry), 1);
+    queueSay('Removed from Up next: ' + entry.title + '.');
+    saveUi(ui);
+  } else {
+    failures.delete(entry);
+    built.delete(entry);
+  }
+  if (pump()) render();
+  else renderQueue();
+  // A retried entry keeps its row unless an empty setup screen took it for this round.
+  const row = removing ? null : $('queue-list').querySelector('tr[data-index="' + ui.queue.indexOf(entry) + '"]');
+  if (row) row.querySelector('[data-act="remove"]').focus();
+  else focusQueueBox();
+});
 
 // ---------- Settings ----------
 
@@ -1088,6 +1619,9 @@ $('confirm-new').addEventListener('close', function (event) {
   ui = defaultUi();
   saveUi(ui);
   suggestions = [];
+  clearQueueBox();
+  // The lobby has no slot for Up next, so nothing else would close a panel left open on the setup screen.
+  $('queue').open = false;
   commit();
 });
 
@@ -1121,17 +1655,26 @@ function render() {
   renderHeader();
   PHASES[state.phase]();
   renderSettings();
+  placeQueue();
+  renderQueue();
 }
 
 subscribe(function () {
   state = load();
+  pump();
   render();
 });
 
 prune();
+// prune() deleted the boards of entries queued under an earlier period, so they move to the current one, and so does
+// a build the setup screen was waiting for.
+const months = lastTwelveMonths();
+if (!Array.isArray(ui.queue)) ui.queue = [];
+ui.queue.concat(ui.building ? [ui.building] : []).forEach(function (entry) {
+  if (!sameJob(entry, { title: entry.title, period: months })) entry.period = months;
+});
+pump();
 render();
-
-if (ui.building) startBuild();
 
 if (ui.lookup && state.phase === 'playing') {
   if (ui.lookup.status === 'searching') liveSearch();

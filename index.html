@@ -154,14 +154,41 @@
       from { opacity: 0; transform: rotate(-45deg) scale(0.5); }
     }
     /* femto shrinks grouped buttons to their narrowest width, and browsers may break a line right after an icon. */
-    [role=group] > button, [role=search] > button, nav button { white-space: nowrap; }
+    [role=group] > button, [role=search] > button, nav button, #queue-list button { white-space: nowrap; }
     #player-buttons { flex-wrap: wrap; }
     /* The grid gap spaces the welcome cards, so they drop femto's card and paragraph bottom margins. */
     #welcome .grid { margin-bottom: var(--femto-block-spacing-vertical); }
     #welcome article, #welcome article > :last-child { margin-bottom: 0; }
     body > footer { color: var(--femto-muted-color); }
     /* Headings take focus only so screen readers announce a new view; they are not controls, so they skip the ring. */
-    h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus { outline: none; }
+    h1[tabindex="-1"]:focus, h2[tabindex="-1"]:focus, h3[tabindex="-1"]:focus { outline: none; }
+    /* Up next stays one line when closed, so news of a background build never moves the controls around it. The line
+       is inline so femto's floated chevron stays on it, and leaves that chevron its room. The icon and label keep
+       their width. The status takes what it needs of the rest before the title does, so a line too long for its
+       screen cuts the title first, down to a few letters, and only then the status. The open panel shows both whole. */
+    #queue-line {
+      display: inline-grid;
+      grid-template-columns: max-content max-content minmax(2em, 1fr) minmax(0, max-content);
+      column-gap: 0.35em;
+      max-width: calc(100% - 2rem);
+      white-space: nowrap;
+      vertical-align: top;
+    }
+    /* femto's summary line is as tall as its text, so the padding keeps descenders inside the box that clips the
+       text, and the margin gives the height back. */
+    #queue-head, #queue-state {
+      min-width: 0;
+      margin-block: -0.25em;
+      padding-block: 0.25em;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #queue-state { font-variant-numeric: tabular-nums; }
+    #queue[data-state=failed] #queue-state { color: var(--femto-del-color); }
+    /* Read by screen readers only. */
+    #queue-live, #next-desc {
+      position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+    }
     /* On narrow screens the header buttons wrap below the title, still right-aligned. */
     nav { flex-wrap: wrap; }
     nav ul:last-of-type { margin-left: auto; }
@@ -210,6 +237,7 @@
 
   <main class="container">
     <div id="message" role="status"></div>
+    <p id="queue-live" role="status"></p>
 
     <section id="splash" hidden>
       <span class="fa-solid fa-link" aria-hidden="true"></span>
@@ -303,10 +331,31 @@
         <progress id="build-progress" aria-labelledby="build-name"></progress>
       </div>
 
+      <div data-queue-slot>
+        <details id="queue">
+          <summary aria-labelledby="queue-label">
+            <span id="queue-line">
+              <span class="fa-solid fa-forward-step" aria-hidden="true"></span>
+              <span><span id="queue-label">Up next</span><span aria-hidden="true">:</span></span>
+              <span id="queue-head">nothing queued</span>
+              <span id="queue-state"></span>
+            </span>
+          </summary>
+          <form id="queue-form" role="search" autocomplete="off">
+            <input type="search" name="q" list="queue-suggestions" placeholder="Category for a later round"
+              aria-label="Up next: search Wikipedia or paste a URL" aria-describedby="queue-note">
+            <button type="submit"><span class="fa-solid fa-plus" aria-hidden="true"></span> Add</button>
+          </form>
+          <datalist id="queue-suggestions"></datalist>
+          <small id="queue-note"></small>
+          <table><tbody id="queue-list"></tbody></table>
+        </details>
+      </div>
+
       <article id="review" hidden>
         <header>
           <hgroup>
-            <h3>
+            <h3 id="review-heading" tabindex="-1">
               <span class="fa-solid fa-table-list" aria-hidden="true"></span>
               <span id="review-title"></span>
             </h3>
@@ -424,6 +473,8 @@
         </button>
       </p>
 
+      <div data-queue-slot></div>
+
       <table>
         <caption>
           <span class="fa-solid fa-clipboard-list" aria-hidden="true"></span> Picks this round
@@ -471,16 +522,18 @@
           </button>
         </footer>
       </article>
+      <div data-queue-slot></div>
       <p>
         <button type="button" id="undo-end" class="secondary outline">
           <span class="fa-solid fa-rotate-left" aria-hidden="true"></span> Undo last
         </button>
-        <button type="button" id="next-round">
+        <button type="button" id="next-round" aria-describedby="next-desc">
           <span class="fa-solid fa-forward" aria-hidden="true"></span> Next round
         </button>
         <button type="button" id="end-game" class="contrast">
           <span class="fa-solid fa-trophy" aria-hidden="true"></span> End game
         </button>
+        <span id="next-desc"></span>
       </p>
     </section>
 
@@ -531,7 +584,7 @@
       <h3 id="confirm-new-title">
         <span class="fa-solid fa-triangle-exclamation" aria-hidden="true"></span> Start a new game?
       </h3>
-      <p>This clears every round and score. Players and settings stay.</p>
+      <p>This clears every round and score, and the Up next list. Players and settings stay.</p>
       <footer>
         <form method="dialog">
           <button value="cancel" class="secondary">
@@ -560,6 +613,21 @@
             <span class="fa-solid fa-user-minus" aria-hidden="true"></span> Remove
           </button>
         </fieldset>
+      </td>
+    </tr>
+  </template>
+
+  <template id="tpl-queue-row">
+    <tr>
+      <th scope="row"></th>
+      <td></td>
+      <td>
+        <button type="button" class="secondary outline" data-act="retry" aria-label="Retry">
+          <span class="fa-solid fa-rotate-right" aria-hidden="true"></span> Retry
+        </button>
+        <button type="button" class="contrast outline" data-act="remove" aria-label="Remove from Up next">
+          <span class="fa-solid fa-xmark" aria-hidden="true"></span> Remove
+        </button>
       </td>
     </tr>
   </template>

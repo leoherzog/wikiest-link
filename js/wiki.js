@@ -13,6 +13,15 @@ const BATCH = 50;
 // this leaves headroom.
 const RATE_LIMIT = 180;
 const RATE_WINDOW_MS = 60000;
+// Requests a minute a background build leaves unspent, so searches and live lookups never wait behind it.
+const RATE_RESERVE = 30;
+// A waiting request looks again at least this often, so a change of priority reaches it within a second.
+const RATE_POLL_MS = 1000;
+// Where a tab keeps the times of its last minute of requests in sessionStorage, so a reload does not forget them.
+const SENT_KEY = 'wikiest-link:sent';
+
+/** Requests per rolling minute a background build may bring the window to. */
+export const BACKGROUND_RATE = RATE_LIMIT - RATE_RESERVE;
 
 // Links inside these never become candidates.
 const SKIP = '.navbox, .vertical-navbox, .sidebar, .reflist, .references, sup.reference, .hatnote, ' +
@@ -108,18 +117,62 @@ function sleep(ms, signal) {
   });
 }
 
-const sent = [];
+// The request times this tab saved that are still inside the window, oldest first. None when nothing was saved or
+// there is no session storage to read, as in Node. A time ahead of the clock is left out, so a clock that was set
+// back cannot hold requests.
+function savedSent() {
+  try {
+    const now = Date.now();
+    const saved = JSON.parse(sessionStorage.getItem(SENT_KEY));
+    return Array.isArray(saved) ? saved.filter(function (t) { return t <= now && now - t < RATE_WINDOW_MS; }) : [];
+  } catch (err) {
+    return [];
+  }
+}
 
-// Waits until one more request keeps this window under RATE_LIMIT per rolling minute, then records it.
+// Saves the window for a reload of this tab. Without session storage the window lives in memory only.
+function saveSent() {
+  try {
+    sessionStorage.setItem(SENT_KEY, JSON.stringify(sent));
+  } catch (err) {
+    // Kept quiet: this runs on every request, and the window in memory still counts it.
+  }
+}
+
+// Times of the requests sent in the last minute, oldest first. A reloaded tab starts from the ones it saved, so a
+// build restarted by the reload cannot spend the same minute's budget twice.
+const sent = savedSent();
+// Signals whose requests are background work. Held weakly, so a finished build's signal is forgotten with it.
+const background = new WeakSet();
+
+/**
+ * Mark the requests made with a signal as background work, or as foreground work again. Background requests go out
+ * only while fewer than BACKGROUND_RATE requests of any kind were sent in the last minute. The throttle reads the
+ * mark before every request, so a build under way changes at its next request, within RATE_POLL_MS.
+ * @param {AbortSignal} signal the signal a build was started with
+ * @param {boolean} on
+ */
+export function setBackground(signal, on) {
+  if (on) background.add(signal);
+  else background.delete(signal);
+}
+
+// Waits until one more request keeps this window under the signal's limit per rolling minute, then records it.
+// The limit is read again on every pass, and an aborted signal throws before it can spend a request.
 async function throttle(signal) {
   for (;;) {
+    if (signal) signal.throwIfAborted();
     const now = Date.now();
     while (sent.length && now - sent[0] >= RATE_WINDOW_MS) sent.shift();
-    if (sent.length < RATE_LIMIT) {
+    const limit = signal && background.has(signal) ? BACKGROUND_RATE : RATE_LIMIT;
+    if (sent.length < limit) {
       sent.push(now);
+      saveSent();
       return;
     }
-    await sleep(RATE_WINDOW_MS - (now - sent[0]), signal);
+    // The window drops under the limit when this request leaves it.
+    const wait = sent[sent.length - limit] + RATE_WINDOW_MS - now;
+    await sleep(Math.min(wait, RATE_POLL_MS), signal);
   }
 }
 
@@ -1300,7 +1353,9 @@ function finishEntry(item) {
 /**
  * Build a board: page HTML → links → canonical titles → candidates → pageviews (one request at a time). An item that
  * stands for its main article takes that article's views, unless the linked article has more, when the item goes back
- * to its linked article and that article's views.
+ * to its linked article and that article's views. A `signal` marked with setBackground leaves RATE_RESERVE requests a
+ * minute free for other work. The last step reports as 'Pageviews' with `done` and `total` counting entries, which the
+ * host's time estimate reads.
  * @param {string} title page to build from
  * @param {{from: string, to: string}} period pageview months, inclusive
  * @param {function(string, number, number)} onProgress (step label, done, total)

@@ -111,7 +111,8 @@ export function subscribe(onChange) {
 }
 
 /**
- * Host-only UI state (board under review, typed text, sort, live lookup), kept apart so it never wakes the scoreboard.
+ * Host-only UI state (board under review, typed text, sort, live lookup, the Up next list), kept apart so it never
+ * wakes the scoreboard.
  * @returns {object}
  */
 export function loadUi() {
@@ -156,6 +157,16 @@ export function getBoard(title, period) {
     console.log('Could not read cached board', err);
     return null;
   }
+}
+
+/**
+ * Whether a board is cached for a page title and pageview period under the current rules, without parsing it.
+ * @param {string} title
+ * @param {{from: string, to: string}} period
+ * @returns {boolean}
+ */
+export function hasBoard(title, period) {
+  return localStorage.getItem(boardKey(title, period)) !== null;
 }
 
 /**
