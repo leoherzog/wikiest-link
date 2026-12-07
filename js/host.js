@@ -11,6 +11,7 @@ import {
   MARKET, points, topItem, turnOrder, turnSlot, upNext, hasOpenSlot, totals, standings,
   revealItems, pickedTitles, roundScore, currentRound, playerName
 } from './scoring.js';
+import { titleCase } from './titles.js';
 
 const SCOREBOARD_URL = 'scoreboard.html';
 const SCOREBOARD_NAME = 'wikiest-link-scoreboard';
@@ -229,7 +230,7 @@ function renderSetup() {
 }
 
 function renderSuggestions() {
-  $('suggestions').replaceChildren(...suggestions.map(function (title) { return new Option('', title); }));
+  $('suggestions').replaceChildren(...suggestionOptions(suggestions));
 }
 
 // Takes the category box's suggestions from runSuggest.
@@ -240,6 +241,36 @@ function showSuggestions(titles) {
 
 function looksLikeUrl(text) {
   return /^https?:\/\//i.test(text);
+}
+
+/**
+ * The text each search suggestion or result shows: its title in title case, unless that would make it read the same
+ * as another, when both keep Wikipedia's spelling so each still names its own page.
+ * @param {Array<string>} titles Wikipedia titles
+ * @returns {Array<string>} in the same order
+ */
+function shownTitles(titles) {
+  const shown = titles.map(titleCase);
+  return shown.map(function (text, i) {
+    return shown.indexOf(text) === shown.lastIndexOf(text) ? text : titles[i];
+  });
+}
+
+// Datalist options for a search box's suggestions. A picked option puts its value in the box, so the value is the
+// shown text.
+function suggestionOptions(titles) {
+  return shownTitles(titles).map(function (text) { return new Option('', text); });
+}
+
+/**
+ * The suggestion a picked datalist option stands for.
+ * @param {Array<string>} titles the box's suggestions
+ * @param {string} text the box's text after the pick
+ * @returns {string|undefined} its Wikipedia title, or undefined when the text is no option's
+ */
+function suggestedTitle(titles, text) {
+  const i = shownTitles(titles).indexOf(text);
+  return i === -1 ? undefined : titles[i];
 }
 
 /**
@@ -269,8 +300,12 @@ $('category-form').elements.q.addEventListener('input', function (event) {
   clearTimeout(searchTimer);
   // Picking a datalist option replaces the text instead of typing it; some browsers send a plain Event.
   const picked = event.inputType === 'insertReplacementText' || event.inputType === undefined;
-  if (picked && suggestions.indexOf(ui.q) !== -1) {
-    chooseCategory(ui.q);
+  const title = picked ? suggestedTitle(suggestions, ui.q) : undefined;
+  if (title !== undefined) {
+    // The box takes Wikipedia's title in place of the option's title case, so building it again builds that page.
+    ui.q = title;
+    event.target.value = title;
+    chooseCategory(title);
     return;
   }
   searchTimer = setTimeout(function () { runSuggest('search', ui.q.trim(), showSuggestions); }, 300);
@@ -328,9 +363,9 @@ function setProgress(label, done, total) {
 // waits for, else on the Up next line. Writes text and the bar only.
 function paintProgress() {
   if (runner && ui.building && sameJob(ui.building, runner)) {
-    setProgress(runner.title + ' · ' + runner.label, runner.done, runner.total);
+    setProgress(titleCase(runner.title) + ' · ' + runner.label, runner.done, runner.total);
   } else if (ui.building) {
-    setProgress(ui.building.title + ' · Starting', 0, 0);
+    setProgress(titleCase(ui.building.title) + ' · Starting', 0, 0);
   } else {
     paintQueue();
   }
@@ -498,7 +533,7 @@ function boardLanded(job, board) {
   }
   if (merged) {
     ui.queue = ui.queue.filter(function (entry) { return entry === keep || !same.includes(entry); });
-    queueSay('"' + job.title + '" is ' + board.title + ', which is already up next.');
+    queueSay('"' + titleCase(job.title) + '" is ' + titleCase(board.title) + ', which is already up next.');
   }
   const awaited = !!ui.building && sameJob(ui.building, job);
   if (awaited) openDraft(board);
@@ -506,8 +541,10 @@ function boardLanded(job, board) {
   // A board that a full store refused is not ready, and its row says so. An entry that turned out to be the category
   // on screen stays queued but hidden from the list, so the news says where it went.
   if (keep && !awaited && !merged && hasBoard(board.title, board.period)) {
-    queueSay(onScreen(keep.title) ? '"' + job.title + '" is ' + board.title + ', which is on screen for this round.'
-      : 'Up next is ready: ' + board.title + '.');
+    const named = titleCase(board.title);
+    queueSay(onScreen(keep.title)
+      ? '"' + titleCase(job.title) + '" is ' + named + ', which is on screen for this round.'
+      : 'Up next is ready: ' + named + '.');
   }
   if (pump() || awaited) render();
   else renderQueue();
@@ -526,11 +563,11 @@ function buildFailed(job, err) {
   if (entry) failures.set(entry, err.message);
   const awaited = !!ui.building && sameJob(ui.building, job);
   if (awaited) {
-    showMessage('Could not build a board for "' + job.title + '": ' + err.message);
+    showMessage('Could not build a board for "' + titleCase(job.title) + '": ' + err.message);
     ui.building = null;
     saveUi(ui);
   } else {
-    queueSay('Up next could not be built: ' + job.title + '. ' + err.message);
+    queueSay('Up next could not be built: ' + titleCase(job.title) + '. ' + err.message);
   }
   if (pump() || awaited) render();
   else renderQueue();
@@ -607,7 +644,7 @@ function itemTags(item, pickedBy) {
   if (item.offList) tags.push('off-list');
   if (item.reason) tags.push(REASON_TAGS[item.reason]);
   else if (item.outlier) tags.push('unlike the other items');
-  if (item.also) tags.push('listed as ' + item.also);
+  if (item.also) tags.push('listed as ' + titleCase(item.also));
   if (item.disambig) tags.push('disambiguation');
   if (item.error) tags.push('pageviews failed');
   else if (item.noData) tags.push('no pageview data');
@@ -628,11 +665,11 @@ function assignButton(item, pickedBy, isTop) {
   if (pickedBy !== undefined) {
     button.className = 'secondary outline';
     const struck = document.createElement('s');
-    struck.textContent = item.title;
+    struck.textContent = titleCase(item.title);
     button.append(struck);
   } else {
     button.className = isTop ? '' : item.valid ? 'outline' : 'secondary outline';
-    button.textContent = item.title;
+    button.textContent = titleCase(item.title);
   }
   if (isTop) {
     const key = document.createElement('kbd');
@@ -652,10 +689,10 @@ function renderBoard(table, rows, opts) {
     const box = cells[0].firstElementChild;
     box.checked = item.valid;
     box.disabled = opts.mode !== 'review';
-    box.setAttribute('aria-label', 'Valid: ' + item.title);
+    box.setAttribute('aria-label', 'Valid: ' + titleCase(item.title));
     const pickedBy = opts.picked ? opts.picked.get(item.title) : undefined;
     if (opts.mode === 'play') cells[1].append(assignButton(item, pickedBy, opts.highlightTop && i === 0));
-    else cells[1].textContent = item.title;
+    else cells[1].textContent = titleCase(item.title);
     appendNote(cells[1], itemTags(item, pickedBy));
     appendNote(cells[1], item.aliases.slice(0, 4).join(' · '));
     cells[2].textContent = item.description;
@@ -688,7 +725,7 @@ function renderReview() {
   const draft = ui.draft;
   $('review').hidden = !draft;
   if (!draft) return;
-  $('review-title').textContent = draft.title;
+  $('review-title').textContent = titleCase(draft.title);
   $('review-meta').textContent = (entryNamed(draft.title) ? 'From Up next · ' : '') +
     draft.items.length + ' candidates' +
     (draft.dropped ? ' · ' + draft.dropped + ' unrelated links left off' : '') +
@@ -724,7 +761,8 @@ function renderReviewSummary() {
   const valid = draft.items.filter(function (i) { return i.valid; }).length;
   const blocker = startBlocker(top);
   $('review-summary').textContent = valid + ' valid · top: ' +
-    (top ? top.title + ' (' + fmt.format(top.views) + ' views)' : 'none') + (blocker ? ' · ' + blocker : '');
+    (top ? titleCase(top.title) + ' (' + fmt.format(top.views) + ' views)' : 'none') +
+    (blocker ? ' · ' + blocker : '');
   $('start-round').disabled = !!blocker;
 }
 
@@ -812,9 +850,9 @@ $('end-game-setup').addEventListener('click', endGame);
 function renderPlay() {
   const round = currentRound(state);
   const info = ROUND_TYPES[round.type];
-  $('play-title').textContent = 'Round ' + round.number + ': ' + round.title;
-  $('play-meta').textContent = info.name + ' · ' + info.goal + (round.final ? ' · Final round' : '') +
-    ' · top: ' + round.top.title + ' (' + fmt.format(round.top.views) + ' views) · ' + periodLabel(round.period);
+  $('play-title').textContent = 'Round ' + round.number + ': ' + titleCase(round.title);
+  $('play-meta').textContent = info.name + ' · ' + info.goal + (round.final ? ' · Final round' : '') + ' · top: ' +
+    titleCase(round.top.title) + ' (' + fmt.format(round.top.views) + ' views) · ' + periodLabel(round.period);
 
   const slot = turnSlot(round);
   const filled = round.picks.length;
@@ -872,19 +910,25 @@ $('player-buttons').addEventListener('click', function (event) {
   $('answer-form').elements.answer.focus();
 });
 
+// A miss's typed text as shown. A pick taken from the board or a lookup with nothing typed records its title as the
+// typed text, and that title shows in title case; what the host typed shows as typed.
+function typedText(pick) {
+  return pick.typed && pick.typed === pick.title ? titleCase(pick.typed) : pick.typed;
+}
+
 // The picks log's answer cell: the title, marked when off-list or ruled valid, or a miss's struck-out text.
 function pickAnswer(pick) {
   const td = document.createElement('td');
   if (pick.miss) {
     const struck = document.createElement('s');
-    struck.textContent = pick.typed || '—';
+    struck.textContent = typedText(pick) || '—';
     td.append(icon('xmark'), ' ', struck, ' ' + MISS_LABELS[pick.reason]);
   } else if (pick.offList) {
-    td.append(icon('globe'), ' ' + pick.title + ' (off-list)');
+    td.append(icon('globe'), ' ' + titleCase(pick.title) + ' (off-list)');
   } else if (pick.ruled) {
-    td.append(icon('gavel'), ' ' + pick.title + ' (ruled valid)');
+    td.append(icon('gavel'), ' ' + titleCase(pick.title) + ' (ruled valid)');
   } else {
-    td.append(pick.title);
+    td.append(titleCase(pick.title));
   }
   return td;
 }
@@ -925,7 +969,8 @@ function clearAnswer() {
 
 // The last-pick readout, such as "Alice: Paris, 73 points. Bob is up."
 function pickSummary(round, pick) {
-  const answer = pick.miss ? MISS_LABELS[pick.reason] + (pick.typed ? ' "' + pick.typed + '"' : '') : pick.title;
+  const answer = pick.miss ? MISS_LABELS[pick.reason] + (pick.typed ? ' "' + typedText(pick) + '"' : '')
+    : titleCase(pick.title);
   const slot = turnSlot(round);
   return playerName(state, pick.playerId) + ': ' + answer + ', ' + pick.points +
     (pick.points === 1 ? ' point. ' : ' points. ') +
@@ -1148,9 +1193,9 @@ function lookupHeading(lk, round) {
   const entry = lk.entry;
   switch (lk.status) {
     case 'searching': return 'Searching Wikipedia for "' + lk.query + '"…';
-    case 'loading': return 'Looking up ' + lk.selected + '…';
+    case 'loading': return 'Looking up ' + titleCase(lk.selected) + '…';
     case 'none': return 'No English Wikipedia article matches "' + lk.query + '".';
-    case 'notarticle': return lk.selected + ' is not an article.';
+    case 'notarticle': return titleCase(lk.selected) + ' is not an article.';
     case 'error': return 'Lookup failed: ' + lk.error;
   }
   const onBoard = boardEntry(round, entry.title);
@@ -1169,8 +1214,9 @@ function renderLookup() {
   status.setAttribute('aria-busy', String(lk.status === 'searching' || lk.status === 'loading'));
 
   const results = $('lookup-results');
-  results.replaceChildren(...lk.results.map(function (title) {
-    return new Option(title, title, false, title === lk.selected);
+  const shown = shownTitles(lk.results);
+  results.replaceChildren(...lk.results.map(function (title, i) {
+    return new Option(shown[i], title, false, title === lk.selected);
   }));
   results.hidden = lk.results.length < 2;
 
@@ -1179,7 +1225,7 @@ function renderLookup() {
   $('lookup-detail').hidden = !entry;
   $('lookup-actions').hidden = !entry;
   if (!entry) return;
-  $('lookup-title').textContent = entry.title;
+  $('lookup-title').textContent = titleCase(entry.title);
   $('lookup-desc').textContent = entry.description || 'No short description';
   const notes = [];
   if (entry.error) notes.push('pageviews failed to load');
@@ -1220,14 +1266,14 @@ function renderEnded() {
   const round = currentRound(state);
   const info = ROUND_TYPES[round.type];
   const sums = totals(state);
-  $('ended-title').textContent = 'Round ' + round.number + ' over: ' + round.title;
+  $('ended-title').textContent = 'Round ' + round.number + ' over: ' + titleCase(round.title);
   $('ended-meta').textContent = info.name + ' · ' + state.players.map(function (p) {
     return p.name + ' +' + roundScore(round, p.id) + ' (' + sums[p.id] + ')';
   }).join(' · ');
   $('reveal-heading').textContent = info.reveal;
   $('reveal-list').replaceChildren(...revealItems(round).map(function (item) {
     const li = document.createElement('li');
-    li.textContent = item.title + ' · ' + fmt.format(item.views) + ' views';
+    li.textContent = titleCase(item.title) + ' · ' + fmt.format(item.views) + ' views';
     return li;
   }));
   const toggle = $('toggle-reveal');
@@ -1352,7 +1398,7 @@ function paintQueue() {
       status += ', building';
     }
   }
-  setText($('queue-head'), first ? first.title : 'nothing queued');
+  setText($('queue-head'), first ? titleCase(first.title) : 'nothing queued');
   setText($('queue-state'), status);
   const mark = first && failed(first) ? 'failed' : '';
   if ($('queue').dataset.state !== mark) $('queue').dataset.state = mark;
@@ -1384,10 +1430,11 @@ function renderQueue() {
     const tr = document.importNode($('tpl-queue-row').content.firstElementChild, true);
     tr.dataset.index = String(ui.queue.indexOf(entry));
     if (runner && sameJob(entry, runner)) tr.dataset.running = '';
-    tr.cells[0].textContent = entry.title;
+    const shown = titleCase(entry.title);
+    tr.cells[0].textContent = shown;
     tr.cells[1].textContent = entryStatus(entry, false);
     tr.querySelectorAll('button').forEach(function (button) {
-      button.setAttribute('aria-label', button.getAttribute('aria-label') + ': ' + entry.title);
+      button.setAttribute('aria-label', button.getAttribute('aria-label') + ': ' + shown);
     });
     if (!failed(entry)) tr.querySelector('[data-act="retry"]').remove();
     return tr;
@@ -1414,7 +1461,7 @@ function renderQueue() {
   const next = ui.queue.find(function (entry) { return !failed(entry); });
   let desc = 'You will choose a category.';
   if (next) {
-    desc = 'Opens ' + next.title +
+    desc = 'Opens ' + titleCase(next.title) +
       (hasBoard(next.title, next.period) ? ', ready to review.' : ', which is still building.');
   }
   setText($('next-desc'), desc);
@@ -1430,7 +1477,7 @@ function queueSay(text) {
 // Takes the Up next box's suggestions from runSuggest.
 function showQueueSuggestions(titles) {
   queueSuggestions = titles;
-  $('queue-suggestions').replaceChildren(...titles.map(function (title) { return new Option('', title); }));
+  $('queue-suggestions').replaceChildren(...suggestionOptions(titles));
 }
 
 // Empties the Up next box, along with its suggestions and the search for more.
@@ -1461,11 +1508,11 @@ function addToQueue(text) {
     return false;
   }
   if (onScreen(title)) {
-    queueSay('"' + title + '" is already on screen for this round.');
+    queueSay('"' + titleCase(title) + '" is already on screen for this round.');
     return false;
   }
   if (entryNamed(title)) {
-    queueSay('"' + title + '" is already up next.');
+    queueSay('"' + titleCase(title) + '" is already up next.');
     return false;
   }
   const period = lastTwelveMonths();
@@ -1476,13 +1523,13 @@ function addToQueue(text) {
   saveUi(ui);
   const took = pump();
   if (took && onScreen(entry.title)) {
-    queueSay('Nothing was chosen for this round, so ' + entry.title + ' is on screen for it now.');
+    queueSay('Nothing was chosen for this round, so ' + titleCase(entry.title) + ' is on screen for it now.');
   } else {
     const played = playedRound(entry.title);
     let tail = '';
     if (played === currentRound(state)) tail = ' It is this round\'s category.';
     else if (played) tail = ' It was round ' + played.number + ' of this game.';
-    queueSay('Added to Up next: ' + entry.title + '.' +
+    queueSay('Added to Up next: ' + titleCase(entry.title) + '.' +
       (hasBoard(entry.title, entry.period) ? ' Its board is ready.' : '') + tail);
   }
   if (took) render();
@@ -1516,9 +1563,12 @@ function submitQueue() {
 // The box is uncontrolled: its text lives only in the input, and no render writes it.
 $('queue-form').elements.q.addEventListener('input', function (event) {
   clearTimeout(queueTimer);
-  // As in the category box, picking a datalist option replaces the text instead of typing it.
+  // As in the category box, picking a datalist option replaces the text instead of typing it, and the box then takes
+  // Wikipedia's title in place of the option's title case.
   const picked = event.inputType === 'insertReplacementText' || event.inputType === undefined;
-  if (picked && queueSuggestions.indexOf(event.target.value) !== -1) {
+  const title = picked ? suggestedTitle(queueSuggestions, event.target.value) : undefined;
+  if (title !== undefined) {
+    event.target.value = title;
     submitQueue();
     return;
   }
@@ -1564,7 +1614,7 @@ $('queue-list').addEventListener('click', function (event) {
   const removing = button.dataset.act === 'remove';
   if (removing) {
     ui.queue.splice(ui.queue.indexOf(entry), 1);
-    queueSay('Removed from Up next: ' + entry.title + '.');
+    queueSay('Removed from Up next: ' + titleCase(entry.title) + '.');
     saveUi(ui);
   } else {
     failures.delete(entry);

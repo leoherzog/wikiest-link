@@ -4,6 +4,7 @@
 import { load, subscribe, periodLabel } from './store.js';
 import { MARKET, turnSlot, upNext, totals, standings, revealItems, currentRound, playerName } from './scoring.js';
 import { $, fmt, icon, ROUND_TYPES } from './dom.js';
+import { titleCase } from './titles.js';
 
 const COUNT_MS = 2000;
 const FLASH_MS = 2400;
@@ -80,7 +81,7 @@ function renderBanner(state, round) {
 
 function renderCategory(state, round) {
   let title = 'Waiting for the host';
-  if (round) title = round.title;
+  if (round) title = titleCase(round.title);
   else if (state.phase === 'setup') title = 'Choosing the next category…';
   else if (state.phase === 'over') title = 'Final standings';
   $('sb-category').textContent = title;
@@ -139,10 +140,17 @@ function renderPlayers(state, round, now) {
   if (flashEnds !== Infinity) flashTimer = setTimeout(render, flashEnds + 50);
 }
 
+// A miss's answer: what the host typed, else its title. A pick taken from the board or a lookup with nothing typed
+// records its title as the typed text, and that title shows in title case; what the host typed shows as typed.
+function missAnswer(pick) {
+  const text = pick.typed || pick.title || 'Miss';
+  return text === pick.title ? titleCase(text) : text;
+}
+
 function pickRow(pick) {
   const tr = fromTemplate(pick.miss ? 'tpl-miss' : 'tpl-pick');
   const answer = tr.cells[0];
-  answer.firstElementChild.textContent = pick.miss ? (pick.typed || pick.title || 'Miss') : pick.title;
+  answer.firstElementChild.textContent = pick.miss ? missAnswer(pick) : titleCase(pick.title);
   if (!pick.miss) answer.querySelector('small').append(' ' + fmt.format(pick.views) + ' views');
   tr.cells[1].firstElementChild.textContent = String(pick.points);
   return tr;
@@ -172,7 +180,7 @@ function renderReveal(round, show) {
   $('sb-reveal-title').textContent = ROUND_TYPES[round.type].reveal;
   const rows = revealItems(round).map(function (item) {
     const tr = fromTemplate('tpl-reveal');
-    tr.cells[0].textContent = item.title;
+    tr.cells[0].textContent = titleCase(item.title);
     tr.cells[1].append(' ' + fmt.format(item.views) + ' views');
     return tr;
   });

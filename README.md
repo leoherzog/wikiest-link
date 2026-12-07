@@ -37,6 +37,8 @@ Settings sets the picks each player makes per round and the turn order, both app
 
 The scoreboard never shows the board or would-be points, and unpicked answers appear only in the reveal. A player's pick rows shrink to fit their card, and past a minimum size the oldest clip so the newest stay visible.
 
+Both windows show Wikipedia's titles in title case, as in List of States and Territories of the United States, and leave any word that already has a capital alone. Builds, lookups, matching and the saved game use Wikipedia's own title, and descriptions and a miss's typed answer appear as written.
+
 ## Which links make the board
 
 Each list item and each table row's item column supplies at most one entry: its first link to an article, when that link starts its line and ends the entry or meets a separator such as a dash, comma or parenthesis. Plain trailing words are allowed when the entry holds no other link, but "Cream of potato" never counts as Potato. A link may also follow a local name of up to three words and "or", as in "Doctor bird or Red-billed streamertail". The item column is the one headed with the list's own noun, such as Film on a list of films, then the one headed Name or Title, or else the column holding most rows' first link, passing over columns headed with a role such as Artist, Country or Director. A Name or Title column takes over from the noun column when it supplies at least three entries and at least twice as many, as on a list of Windows versions whose Version column holds numbers. Only tables with a header cell supply entries, and lists and tables inside infoboxes, galleries, and figures supply none. These rules work the same on any list page.
@@ -81,6 +83,7 @@ The host console is the only writer. The scoreboard re-renders on `storage` even
 | `js/store.js` | State, persistence, board cache, cross-window sync |
 | `js/wiki.js` | Wikipedia and pageviews client, board building |
 | `js/scoring.js` | Round scoring, turn order, standings |
+| `js/titles.js` | Title case for the Wikipedia titles both pages show |
 | `js/dom.js` | Element lookup, number formatting, icons, and round type copy shared by both pages |
 | `css/app.css` | Scoreboard stage, type scaling, fonts and mark colors; the host's few rules sit in `index.html` |
 | `favicon.svg` | Tab icon: Font Awesome's `link` in femto's orange-550, or orange-350 in dark mode, as literal hex because an SVG image cannot read CSS variables |
