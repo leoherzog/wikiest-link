@@ -1192,8 +1192,7 @@ function promoteMains(items, texts, mains, profile, title, claims) {
  * @param {object} item a candidate with `via` from candidatesFromLinks, changed in place
  */
 function restoreLinked(item) {
-  const { title, pageid, wikibase, description, categories, outlier } = item.via;
-  Object.assign(item, { title, pageid, wikibase, description, categories, outlier });
+  Object.assign(item, item.via);
   delete item.via;
 }
 
@@ -1390,18 +1389,23 @@ export async function buildBoard(title, period, onProgress, signal, cached) {
   const candidates = await collectCandidates(page, onProgress, signal);
   const items = candidates.items;
   for (let i = 0; i < items.length; i++) {
+    const item = items[i];
     onProgress('Pageviews', i, items.length);
     try {
-      const views = await fetchViews(items[i].title, period, signal);
-      const linked = items[i].via ? await fetchViews(items[i].via.title, period, signal) : null;
-      // A main article with fewer views than the linked one is not where the interest is.
-      if (linked && views.views < linked.views) restoreLinked(items[i]);
-      Object.assign(items[i], linked && !items[i].via ? linked : views);
+      let views = await fetchViews(item.title, period, signal);
+      if (item.via) {
+        const linked = await fetchViews(item.via.title, period, signal);
+        if (views.views < linked.views) {
+          restoreLinked(item);
+          views = linked;
+        }
+      }
+      Object.assign(item, views);
     } catch (err) {
       if (signal && signal.aborted) throw err;
-      console.log('Pageviews failed for ' + items[i].title, err);
-      items[i].error = true;
-      items[i].noData = true;
+      console.log('Pageviews failed for ' + item.title, err);
+      item.error = true;
+      item.noData = true;
     }
   }
   onProgress('Pageviews', items.length, items.length);
