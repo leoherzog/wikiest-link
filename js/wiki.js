@@ -229,6 +229,43 @@ function wikidata(params, signal) {
 }
 
 /**
+ * Calls fetchBatch on each run of up to 50 values, one run at a time, and merges the Maps it returns.
+ * @param {Array} values
+ * @param {string} label the step label for onProgress
+ * @param {function(string, number, number)} onProgress called with (label, batches done, total batches) before each
+ *   batch and once after the last; never called for no values
+ * @param {function(Array): Promise<Map>} fetchBatch
+ * @returns {Promise<Map>} the batches' entries, in batch order
+ */
+async function inBatches(values, label, onProgress, fetchBatch) {
+  const merged = new Map();
+  const total = Math.ceil(values.length / BATCH);
+  for (let i = 0; i < total; i++) {
+    onProgress(label, i, total);
+    (await fetchBatch(values.slice(i * BATCH, (i + 1) * BATCH))).forEach(function (value, key) {
+      merged.set(key, value);
+    });
+  }
+  if (total) onProgress(label, total, total);
+  return merged;
+}
+
+/**
+ * Each part of a Wikipedia query's answer, following `continue` until the answer is whole.
+ * @param {object} params query parameters, without the continue ones
+ * @param {AbortSignal} [signal]
+ * @yields {object} each response's `query`, or {} when it has none
+ */
+async function* queryParts(params, signal) {
+  let cont = {};
+  while (cont) {
+    const data = await api(Object.assign({}, params, cont), signal);
+    yield data.query || {};
+    cont = data.continue || null;
+  }
+}
+
+/**
  * Article suggestions for a search box. Unresolved suggestions keep the typed text, so a datalist still shows them.
  * @param {string} text
  * @param {AbortSignal} [signal]
@@ -689,26 +726,24 @@ function extractLinks(html, title) {
  *   section of its target
  */
 async function resolveTitles(titles, onProgress, signal) {
-  const unique = Array.from(new Set(titles));
-  const result = new Map();
-  const total = Math.ceil(unique.length / BATCH);
-  for (let start = 0; start < unique.length; start += BATCH) {
-    const batch = unique.slice(start, start + BATCH);
+  // inBatches reports before each batch, and this reports after each.
+  function afterEach(label, done, total) {
+    if (onProgress && done > 0) onProgress(done, total);
+  }
+  return inBatches(Array.from(new Set(titles)), '', afterEach, async function (batch) {
     const normalized = new Map();
     const redirects = new Map();
     const pages = new Map();
-    let cont = {};
-    while (cont) {
-      const data = await api(Object.assign({
-        action: 'query',
-        titles: batch.join('|'),
-        redirects: '1',
-        prop: 'description|pageprops|categories',
-        ppprop: 'disambiguation|wikibase_item',
-        clshow: '!hidden',
-        cllimit: 'max'
-      }, cont), signal);
-      const q = data.query || {};
+    const params = {
+      action: 'query',
+      titles: batch.join('|'),
+      redirects: '1',
+      prop: 'description|pageprops|categories',
+      ppprop: 'disambiguation|wikibase_item',
+      clshow: '!hidden',
+      cllimit: 'max'
+    };
+    for await (const q of queryParts(params, signal)) {
       (q.normalized || []).forEach(function (n) { normalized.set(n.from, n.to); });
       (q.redirects || []).forEach(function (r) { redirects.set(r.from, r); });
       (q.pages || []).forEach(function (p) {
@@ -718,8 +753,8 @@ async function resolveTitles(titles, onProgress, signal) {
           categories: prev.categories.concat((p.categories || []).map(function (c) { return c.title; }))
         }));
       });
-      cont = data.continue || null;
     }
+    const result = new Map();
     batch.forEach(function (title) {
       let name = normalized.get(title) || title;
       let section = false;
@@ -743,9 +778,8 @@ async function resolveTitles(titles, onProgress, signal) {
         section: section
       });
     });
-    if (onProgress) onProgress(start / BATCH + 1, total);
-  }
-  return result;
+    return result;
+  });
 }
 
 /**
@@ -905,34 +939,20 @@ function ownCategories(items) {
  *   page is missing; hidden maintenance categories are left out
  */
 async function categoryParents(categories, onProgress, signal) {
-  const unique = Array.from(new Set(categories));
-  const result = new Map(unique.map(function (c) { return [c, []]; }));
-  const total = Math.ceil(unique.length / BATCH);
-  for (let start = 0; start < unique.length; start += BATCH) {
-    onProgress('Category parents', start / BATCH, total);
-    const batch = unique.slice(start, start + BATCH);
+  return inBatches(Array.from(new Set(categories)), 'Category parents', onProgress, async function (batch) {
+    const parents = new Map(batch.map(function (c) { return [c, []]; }));
     const asked = new Map(batch.map(function (c) { return [c, c]; }));
-    let cont = {};
-    while (cont) {
-      const data = await api(Object.assign({
-        action: 'query',
-        titles: batch.join('|'),
-        prop: 'categories',
-        clshow: '!hidden',
-        cllimit: 'max'
-      }, cont), signal);
-      const q = data.query || {};
+    const params = { action: 'query', titles: batch.join('|'), prop: 'categories', clshow: '!hidden', cllimit: 'max' };
+    for await (const q of queryParts(params, signal)) {
       (q.normalized || []).forEach(function (n) { if (asked.has(n.from)) asked.set(n.to, asked.get(n.from)); });
       (q.pages || []).forEach(function (p) {
         const key = asked.get(p.title);
         if (key === undefined) return;
-        result.get(key).push(...(p.categories || []).map(function (c) { return c.title; }));
+        parents.get(key).push(...(p.categories || []).map(function (c) { return c.title; }));
       });
-      cont = data.continue || null;
     }
-  }
-  if (total) onProgress('Category parents', total, total);
-  return result;
+    return parents;
+  });
 }
 
 /**
@@ -971,14 +991,10 @@ function claimTargets(response) {
  */
 async function entryClaims(ids, onProgress, signal) {
   const found = new Map(ids.map(function (id) { return [id, []]; }));
-  const total = Math.ceil(ids.length / BATCH);
-  for (let i = 0; i < total; i++) {
-    onProgress('Wikidata claims', i, total);
-    const batch = ids.slice(i * BATCH, (i + 1) * BATCH);
-    const data = await wikidata({ action: 'wbgetentities', ids: batch.join('|'), props: 'claims' }, signal);
-    claimTargets(data).forEach(function (targets, id) { found.set(id, targets); });
-  }
-  if (total) onProgress('Wikidata claims', total, total);
+  const fetched = await inBatches(ids, 'Wikidata claims', onProgress, async function (batch) {
+    return claimTargets(await wikidata({ action: 'wbgetentities', ids: batch.join('|'), props: 'claims' }, signal));
+  });
+  fetched.forEach(function (targets, id) { found.set(id, targets); });
   return found;
 }
 
