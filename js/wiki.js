@@ -331,12 +331,6 @@ function hrefTarget(href) {
   return title ? { title: title, fragment: url.hash !== '' } : null;
 }
 
-// Page title a link in parsed HTML points to, or null, as hrefTarget gives it.
-function titleFromHref(href) {
-  const target = hrefTarget(href);
-  return target ? target.title : null;
-}
-
 /**
  * Rendered HTML of a page, following redirects.
  * @param {string} title
@@ -356,10 +350,15 @@ async function fetchPage(title, signal) {
   return { title: data.parse.title, html: data.parse.text };
 }
 
+// Text collapsed to single spaces and trimmed.
+function collapse(text) {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
 // First end-matter h2; everything after it is skipped. With edit links disabled, an h2's text is its heading.
 function findCutoff(doc) {
   return Array.from(doc.querySelectorAll('h2')).find(function (h2) {
-    return END_SECTIONS.includes(h2.textContent.replace(/\s+/g, ' ').trim().toLowerCase());
+    return END_SECTIONS.includes(collapse(h2.textContent).toLowerCase());
   });
 }
 
@@ -386,7 +385,7 @@ function tableGrid(table) {
 // files, categories, and other namespaces never count as a row's item.
 function articleLinks(container, scope) {
   return Array.from(container.querySelectorAll(LINK)).filter(function (a) {
-    const title = titleFromHref(a.getAttribute('href'));
+    const title = hrefTarget(a.getAttribute('href'))?.title;
     return a.closest(scope.tagName) === scope && title && !NAMESPACE.test(title);
   });
 }
@@ -408,7 +407,7 @@ function headerRows(rows) {
 function headerText(cell) {
   const copy = cell.cloneNode(true);
   copy.querySelectorAll('sup, style, script').forEach(function (el) { el.remove(); });
-  return copy.textContent.replace(/\(s\)/g, '').replace(/\s+/g, ' ').trim();
+  return collapse(copy.textContent.replace(/\(s\)/g, ''));
 }
 
 // A list title's subject, lowercased: "List of airlines of the United States" gives "airlines".
@@ -535,7 +534,7 @@ function textAround(entry, link, skip = null) {
       return;
     }
     if (node.tagName === 'LI' && node !== entry) add('\n');
-    if (node.tagName === 'A' && node !== link && titleFromHref(node.getAttribute('href') || '')) otherLinks++;
+    if (node.tagName === 'A' && node !== link && hrefTarget(node.getAttribute('href') || '')?.title) otherLinks++;
     for (let child = node.firstChild; child; child = child.nextSibling) walk(child);
   }
   walk(entry);
@@ -609,8 +608,7 @@ function leadCount(layout, lastHeader, table, cols) {
 // A table's item columns: those headed with a list noun, unless a different column headed with a name or title gives
 // at least NAME_MIN_LEADS lead links and NAME_LEAD_RATIO times as many; else the name columns; else the column that
 // holds most rows' first link outside role columns. The link fallback never competes.
-function itemColumns(layout, header, table, nouns) {
-  const lastHeader = header.length ? header[header.length - 1] : -1;
+function itemColumns(layout, header, lastHeader, table, nouns) {
   const noun = nounColumns(layout.grid, header, nouns);
   const name = nameColumns(layout.grid, header);
   if (noun.length && name.length && name.join() !== noun.join()) {
@@ -647,7 +645,7 @@ function itemGroups(doc, title) {
     const layout = tableGrid(table);
     const header = headerRows(layout.rows);
     const lastHeader = header.length ? header[header.length - 1] : -1;
-    const itemCols = itemColumns(layout, header, table, nouns);
+    const itemCols = itemColumns(layout, header, lastHeader, table, nouns);
     columnRows(layout, lastHeader, table, itemCols).forEach(function (row) { addGroup(row.cells, row.links); });
   });
 
@@ -659,11 +657,6 @@ function itemGroups(doc, title) {
   });
 
   return groups;
-}
-
-// Text collapsed to single spaces and trimmed.
-function collapse(text) {
-  return text.replace(/\s+/g, ' ').trim();
 }
 
 // The links that sit under a non-entry heading: the nearest h2 before the link, the nearest h3 since that h2, or the
