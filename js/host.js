@@ -455,10 +455,18 @@ function offerNext() {
   return true;
 }
 
+// Whether the runner is building an Up next entry that still needs its board.
+function owed(run) {
+  return QUEUE_PHASES.includes(state.phase) && shownQueue().some(function (entry) {
+    return sameJob(entry, run) && needsBuild(entry);
+  });
+}
+
 /**
  * Bring Up next and the build runner in line with the game. Safe after any change, and called after every change
- * to the phase, ui.building, ui.draft or ui.queue. The build in flight is aborted only when it is no longer the one
- * wanted first. Never renders and never moves focus.
+ * to the phase, ui.building, ui.draft or ui.queue. The build in flight is aborted only for the board the setup screen
+ * waits for, or when nothing needs it any more: a background build is never dropped for another, so a retry or a new
+ * order takes effect when it finishes. Never renders and never moves focus.
  * @returns {boolean} true when the setup screen's own content changed, so the caller must render()
  */
 function pump() {
@@ -467,13 +475,13 @@ function pump() {
   if (state.phase !== 'setup') ui.building = null;
   const took = offerNext();
   const job = wanted();
-  if (runner && (!job || !sameJob(job, runner))) {
+  if (runner && !(job && sameJob(job, runner)) && (ui.building || !owed(runner))) {
     runner.controller.abort();
     runner = null;
   }
   if (job && !runner) runBuild(job);
   // Only the board the setup screen waits for may use the whole request budget.
-  if (runner) wiki.setBackground(runner.controller.signal, job !== ui.building);
+  if (runner) wiki.setBackground(runner.controller.signal, !(ui.building && sameJob(ui.building, runner)));
   return took;
 }
 
