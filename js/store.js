@@ -111,8 +111,8 @@ export function subscribe(onChange) {
 }
 
 /**
- * Host-only UI state (board under review, typed text, sort, live lookup, the Up next list), kept apart so it never
- * wakes the scoreboard.
+ * Host-only UI state (the lineup of categories and the board under review, the typed answer, sort, live lookup), kept
+ * apart so it never wakes the scoreboard.
  * @returns {object}
  */
 export function loadUi() {
