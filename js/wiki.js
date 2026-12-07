@@ -1116,23 +1116,17 @@ function namedIn(name, title) {
 }
 
 /**
- * Main articles: an item filed under the category named after another article it names stands for that article. The
- * item names it by its title without its parenthetical or by its lead link's text: Diamond for Diamond (gemstone) in
- * Category:Diamond. The main article must be an article with no parenthetical, not be another list, the list's
- * subject, named in the list's title, or another item, and be named so by this item alone. It must also reach
- * OUTLIER_SCORE of the median by its own categories, carry a category other than its own that MAIN_SHARED_ITEMS items
- * and MAIN_SHARED_SHARE of them carry, and be of no KINDS the item is not, while the item must not be a taxon by its
- * Wikidata parent taxon or name the list's kind by listKindIn: by the words beyond the main article's, never; by its
- * parenthetical, only for a main article no less typical than the item. The item then takes its title, page ID,
- * description, Wikidata item and categories, keeps its own as `via` to restore with restoreLinked, and is not an
- * outlier. An item with a reason, or with a dated parenthetical such as (2019 film), is left as it is.
+ * Move each item that stands for a main article to that article: Diamond (gemstone), filed under Category:Diamond,
+ * moves to Diamond. The item takes the main article's title, page ID, description, Wikidata item and categories, keeps
+ * its own as `via` to restore with restoreLinked, and is not an outlier.
  * @param {Array<object>} items from fitToItems, changed in place
  * @param {Map<object, Array<string>>} texts each item's lead link texts
  * @param {Map<string, object|null>} mains resolutions of mainNames' titles, from resolveTitles
  * @param {object|null} profile from typicalityProfile
  * @param {string} title the list page's canonical title
  * @param {Map<string, Array<{property: string, id: string}>>} claims from entryClaims, for the taxon test
- * @returns {Array<object>} the items, without other links to a main article an item now stands for
+ * @returns {Array<object>} the items, without other links to a main article an item now stands for; the items as they
+ *   are when there is no profile
  */
 function promoteMains(items, texts, mains, profile, title, claims) {
   if (!profile) return items;
@@ -1172,7 +1166,6 @@ function promoteMains(items, texts, mains, profile, title, claims) {
   });
   const merged = new Set();
   claimed.forEach(function (found, pageid) {
-    // An article two items name covers more than one entry.
     if (found.length !== 1) return;
     const { entry, main } = found[0];
     entry.via = { title: entry.title, pageid: entry.pageid, wikibase: entry.wikibase, description: entry.description,
@@ -1235,10 +1228,7 @@ function demoteOtherPerformers(entries, claims) {
 
 /**
  * Board candidates from a list page's links and their resolutions: deduped, flagged as items, and fitted to the list.
- * A group's lead link makes its target an item unless it is a section link naming something inside its target or sits
- * under a non-entry heading; the entry then keeps that `reason` unless another lead link makes it an item. Outliers
- * are lifted by their own category's parents, items move to their main articles, then other performers' works are
- * demoted. Each candidate keeps its resolution's `pageid`, `wikibase` and `categories` until finishEntry drops them.
+ * Each candidate keeps its resolution's `pageid`, `wikibase` and `categories` until finishEntry drops them.
  * @param {string} title the list page's canonical title
  * @param {Array<{title: string, group: number, text: string, fragment: boolean, aside: boolean}>} links from
  *   extractLinks
