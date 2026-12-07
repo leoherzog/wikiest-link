@@ -839,6 +839,11 @@ function newItem(page) {
   };
 }
 
+// Whether an entry is one of the list's items and not a disambiguation page.
+function isSeed(entry) {
+  return entry.item && !entry.disambig;
+}
+
 // Words that start a category's qualifier: "Cocktails with beer", "Films directed by …", "Musicals set in …".
 const QUALIFIER = /\s(of|in|by|from|with|for|on|about|at|to|based|set|featuring|starring|written|directed|produced|composed|released|published|established|disestablished|named|adapted|made)\s.*$/;
 
@@ -1019,7 +1024,7 @@ function dropForeignItems(entries, title) {
       e.reason = null;
     }
   });
-  const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
+  const seeds = entries.filter(isSeed);
   if (seeds.length < PROFILE_MIN_ITEMS) return;
   KINDS.forEach(function (kind) {
     function isKind(e) { return kindsOf(e.categories).includes(kind); }
@@ -1037,7 +1042,7 @@ function dropForeignItems(entries, title) {
  *   is the count of items; null when the list has under PROFILE_MIN_ITEMS items or its median item's typicality is 0
  */
 function typicalityProfile(entries) {
-  const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
+  const seeds = entries.filter(isSeed);
   if (seeds.length < PROFILE_MIN_ITEMS) return null;
   const counts = new Map();
   const carried = new Map();
@@ -1165,7 +1170,7 @@ function promoteMains(items, texts, mains, profile, title, claims) {
   }
   const claimed = new Map();
   items.forEach(function (e) {
-    if (!e.item || e.disambig || e.reason !== null) return;
+    if (!isSeed(e) || e.reason !== null) return;
     const main = mainNames(e, texts).map(function (name) { return mains.get(name); })
       .find(function (m) { return qualifies(e, m); });
     if (!main) return;
@@ -1214,7 +1219,7 @@ function demoteOtherPerformers(entries, claims) {
       return c.id;
     })));
   }
-  const seeds = entries.filter(function (e) { return e.item && !e.disambig; });
+  const seeds = entries.filter(isSeed);
   const have = seeds.filter(function (e) { return performers(e).length > 0; });
   if (!have.length || have.length < PERFORMER_MIN_SHARE * seeds.length) return;
   const counts = new Map();
@@ -1226,7 +1231,7 @@ function demoteOtherPerformers(entries, claims) {
   counts.forEach(function (n, id) { if (top === null || n > counts.get(top)) top = id; });
   if (counts.get(top) / have.length < DOMINANT_SHARE) return;
   entries.forEach(function (e) {
-    if (!e.item || e.outlier || e.disambig) return;
+    if (!isSeed(e) || e.outlier) return;
     const own = performers(e);
     if (!own.length || own.includes(top)) return;
     if (own.some(function (id) { return counts.get(id) / have.length >= PERFORMER_ALLOW_SHARE; })) return;
@@ -1291,7 +1296,7 @@ function candidatesFromLinks(title, links, resolved, known = {}) {
   const profile = typicalityProfile(all);
   let items = fitToItems(all, profile, known.parents);
   const mainTitles = Array.from(new Set(items.filter(function (e) {
-    return e.item && !e.disambig && e.reason === null;
+    return isSeed(e) && e.reason === null;
   }).flatMap(function (e) { return mainNames(e, texts); })));
   if (known.mains && known.claims) items = promoteMains(items, texts, known.mains, profile, title, known.claims);
   if (known.claims) demoteOtherPerformers(items, known.claims);
@@ -1309,7 +1314,7 @@ function candidatesFromLinks(title, links, resolved, known = {}) {
  */
 async function fetchKnown(first, onProgress, signal) {
   const known = { parents: await categoryParents(ownCategories(first.items), onProgress, signal) };
-  const ids = Array.from(new Set(first.items.filter(function (e) { return e.item && !e.disambig && e.wikibase; })
+  const ids = Array.from(new Set(first.items.filter(function (e) { return isSeed(e) && e.wikibase; })
     .map(function (e) { return e.wikibase; })));
   try {
     known.claims = await entryClaims(ids, onProgress, signal);
@@ -1411,7 +1416,7 @@ export async function buildBoard(title, period, onProgress, signal, cached) {
   onProgress('Pageviews', items.length, items.length);
   items.forEach(finishEntry);
   // Items whose views failed to load start unchecked so a false 0 cannot score.
-  items.forEach(function (item) { item.valid = item.item && !item.outlier && !item.disambig && !item.error; });
+  items.forEach(function (item) { item.valid = isSeed(item) && !item.outlier && !item.error; });
   return { title: page.title, period: period, items: items, dropped: candidates.dropped };
 }
 
